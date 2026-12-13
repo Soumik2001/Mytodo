@@ -18,9 +18,9 @@ function Bar({ value, max, className }: { value: number; max: number; className?
 
 export default function ReportsPage() {
   const { tasks, members, clients, me } = useStore();
-  const open = tasks.filter((t) => isOpen(t.status));
-  const finished = tasks.filter((t) => !isOpen(t.status));
-  const overdue = open.filter((t) => t.due < 0 && t.status !== "hold");
+  const open = tasks.filter((t) => isOpen(t.kind));
+  const finished = tasks.filter((t) => !isOpen(t.kind));
+  const overdue = open.filter((t) => t.due < 0 && t.kind !== "hold");
 
   // A member only receives their own tasks, so the per-member lists show just them.
   const perMember = members

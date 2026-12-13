@@ -20,7 +20,7 @@ const db = await mysql.createConnection({
 });
 
 const tables = [
-  'chat_reads', 'password_resets', 'push_subscriptions', 'task_files', 'files', 'notifications', 'messages', 'activity', 'task_status_history',
+  'task_comments', 'team_stages', 'chat_reads', 'password_resets', 'push_subscriptions', 'task_files', 'files', 'notifications', 'messages', 'activity', 'task_status_history',
   'tasks', 'team_members', 'teams', 'sessions', 'users',
 ];
 if (process.argv.includes('--reset')) {
@@ -67,7 +67,133 @@ await addColumnIfMissing('users', 'totp_secret', 'VARCHAR(64) NULL');
 await addColumnIfMissing('users', 'totp_pending', 'VARCHAR(64) NULL');
 await addColumnIfMissing('users', 'totp_last_step', 'BIGINT NULL');
 await addColumnIfMissing('users', 'recovery_codes', 'JSON NULL');
+await addColumnIfMissing('tasks', 'description', 'TEXT NULL');
+await addColumnIfMissing('sessions', 'team_id', 'INT UNSIGNED NULL');
+await addColumnIfMissing('team_members', 'removed_at', 'DATETIME NULL');
+
+// The stages every new team starts with. Keep in step with DEFAULT_STAGES in src/stages.ts.
+// [name, colour, kind, the status this stage replaces in a database from before custom stages]
+const DEFAULT_STAGES = [
+  ['Work Assigned', 'slate', 'todo', 'assigned'],
+  ['In Progress', 'sky', 'active', 'progress'],
+  ['In Review', 'violet', 'review', 'review'],
+  ['Revision', 'orange', 'active', 'revision'],
+  ['Completed', 'emerald', 'done', 'completed'],
+  ['Submitted to Client', 'teal', 'done', 'submitted'],
+  ['On Hold', 'zinc', 'hold', 'hold'],
+];
+/** Gives a team the default stages and returns their ids by old status name. */
+async function createDefaultStages(teamId) {
+  const byStatus = {};
+  for (const [i, [name, color, kind, status]] of DEFAULT_STAGES.entries()) {
+    const [r] = await db.query('INSERT INTO team_stages (team_id, name, color, kind, position) VALUES (?, ?, ?, ?, ?)', [
+      teamId, name, color, kind, i,
+    ]);
+    byStatus[status] = r.insertId;
+  }
+  return byStatus;
+}
+
+// Stages used to be a fixed list stored in tasks.status. On such a database, each team gets the
+// default stages and every task moves to the stage that matches its old status.
+const [oldStatus] = await db.query(
+  "SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'tasks' AND column_name = 'status'",
+);
+if (oldStatus.length > 0) {
+  await addColumnIfMissing('tasks', 'stage_id', 'INT UNSIGNED NULL');
+  const [teams] = await db.query('SELECT id FROM teams');
+  for (const { id } of teams) {
+    const [[{ n }]] = await db.query('SELECT COUNT(*) AS n FROM team_stages WHERE team_id = ?', [id]);
+    const byStatus = n > 0 ? null : await createDefaultStages(id);
+    if (byStatus) {
+      for (const [status, stageId] of Object.entries(byStatus)) {
+        await db.query('UPDATE tasks SET stage_id = ? WHERE team_id = ? AND status = ?', [stageId, id, status]);
+      }
+    }
+  }
+  const [[{ left }]] = await db.query('SELECT COUNT(*) AS `left` FROM tasks WHERE stage_id IS NULL');
+  if (left > 0) throw new Error(`${left} tasks could not be given a stage; nothing was removed. Check them and run again.`);
+  await db.query('ALTER TABLE tasks DROP INDEX idx_tasks_board, DROP COLUMN status, MODIFY stage_id INT UNSIGNED NOT NULL, ADD FOREIGN KEY (stage_id) REFERENCES team_stages(id), ADD INDEX idx_tasks_board (team_id, stage_id)');
+  console.log('Moved every task from the fixed status list to its team\'s own stages.');
+}
+
+// Read positions in chat used to be keyed by "team" or a user id. With several teams they are
+// keyed by team as well: "t<team id>:team" or "t<team id>:<user id>".
+await db.query(
+  `UPDATE chat_reads r
+      JOIN (SELECT user_id, MIN(team_id) AS team_id FROM team_members GROUP BY user_id) m ON m.user_id = r.user_id
+      SET r.chat_key = CONCAT('t', m.team_id, ':', r.chat_key)
+    WHERE r.chat_key NOT LIKE 't%:%'`,
+);
+await db.query('ALTER TABLE chat_reads MODIFY chat_key VARCHAR(40) NOT NULL');
+
 await addColumnIfMissing('users', 'avatar_file_id', 'INT UNSIGNED NULL, ADD FOREIGN KEY (avatar_file_id) REFERENCES files(id) ON DELETE SET NULL');
+
+// Every foreign key the app relies on: [table, column, referenced table, what happens on delete].
+// They are (re)checked here because a database first created on a MyISAM default has none of them.
+const FOREIGN_KEYS = [
+  ['sessions', 'user_id', 'users', 'CASCADE'],
+  ['teams', 'created_by', 'users', 'RESTRICT'],
+  ['team_members', 'team_id', 'teams', 'CASCADE'],
+  ['team_members', 'user_id', 'users', 'CASCADE'],
+  ['team_stages', 'team_id', 'teams', 'CASCADE'],
+  ['tasks', 'team_id', 'teams', 'CASCADE'],
+  ['tasks', 'assignee_id', 'users', 'RESTRICT'],
+  ['tasks', 'created_by', 'users', 'RESTRICT'],
+  ['tasks', 'stage_id', 'team_stages', 'RESTRICT'],
+  ['task_status_history', 'task_id', 'tasks', 'CASCADE'],
+  ['task_status_history', 'changed_by', 'users', 'RESTRICT'],
+  ['task_comments', 'task_id', 'tasks', 'CASCADE'],
+  ['task_comments', 'user_id', 'users', 'RESTRICT'],
+  ['activity', 'team_id', 'teams', 'CASCADE'],
+  ['activity', 'user_id', 'users', 'RESTRICT'],
+  ['files', 'team_id', 'teams', 'CASCADE'],
+  ['files', 'uploader_id', 'users', 'RESTRICT'],
+  ['task_files', 'task_id', 'tasks', 'CASCADE'],
+  ['task_files', 'file_id', 'files', 'CASCADE'],
+  ['messages', 'team_id', 'teams', 'CASCADE'],
+  ['messages', 'sender_id', 'users', 'RESTRICT'],
+  ['messages', 'recipient_id', 'users', 'RESTRICT'],
+  ['messages', 'file_id', 'files', 'SET NULL'],
+  ['notifications', 'user_id', 'users', 'CASCADE'],
+  ['push_subscriptions', 'user_id', 'users', 'CASCADE'],
+  ['password_resets', 'user_id', 'users', 'CASCADE'],
+  ['chat_reads', 'user_id', 'users', 'CASCADE'],
+  ['users', 'avatar_file_id', 'files', 'SET NULL'],
+];
+const [notInnodb] = await db.query(
+  "SELECT TABLE_NAME AS name FROM information_schema.tables WHERE table_schema = DATABASE() AND ENGINE <> 'InnoDB'",
+);
+for (const { name } of notInnodb) await db.query(`ALTER TABLE ${name} ENGINE = InnoDB`);
+if (notInnodb.length) console.log(`Converted ${notInnodb.length} tables to InnoDB so foreign keys are enforced.`);
+
+const [existingKeys] = await db.query(
+  'SELECT TABLE_NAME AS t, COLUMN_NAME AS c FROM information_schema.key_column_usage WHERE table_schema = DATABASE() AND referenced_table_name IS NOT NULL',
+);
+const missing = FOREIGN_KEYS.filter(([t, c]) => !existingKeys.some((k) => k.t === t && k.c === c));
+if (missing.length) {
+  // Rows left pointing at something that no longer exists would stop a key being added. Do what
+  // the key would have done at the time: delete the row (CASCADE) or clear the column (SET NULL).
+  // Three passes, because removing one orphan can orphan the rows that hung off it.
+  for (let pass = 0; pass < 3; pass++) {
+    for (const [table, column, parent, onDelete] of missing) {
+      const orphan = `FROM ${table} c LEFT JOIN ${parent} p ON p.id = c.${column} WHERE c.${column} IS NOT NULL AND p.id IS NULL`;
+      if (onDelete === 'CASCADE') {
+        const [r] = await db.query(`DELETE c ${orphan}`);
+        if (r.affectedRows) console.log(`Removed ${r.affectedRows} leftover rows from ${table} (their ${parent} row was gone).`);
+      } else if (onDelete === 'SET NULL') {
+        await db.query(`UPDATE ${table} c LEFT JOIN ${parent} p ON p.id = c.${column} SET c.${column} = NULL WHERE c.${column} IS NOT NULL AND p.id IS NULL`);
+      } else {
+        const [[{ n }]] = await db.query(`SELECT COUNT(*) AS n ${orphan}`);
+        if (n > 0) throw new Error(`${n} rows in ${table} have a ${column} that matches no ${parent} row. Fix them, then run this again.`);
+      }
+    }
+  }
+  for (const [table, column, parent, onDelete] of missing) {
+    await db.query(`ALTER TABLE ${table} ADD FOREIGN KEY (${column}) REFERENCES ${parent}(id) ON DELETE ${onDelete}`);
+  }
+  console.log(`Added ${missing.length} foreign keys.`);
+}
 console.log('Tables are in place.');
 
 const [[{ users }]] = await db.query('SELECT COUNT(*) AS users FROM users');
@@ -113,6 +239,8 @@ const teamId = team.insertId;
 await db.query('INSERT INTO team_members (team_id, user_id, role) VALUES ?', [
   ids.map((id) => [teamId, id, id === sara ? 'admin' : 'member']),
 ]);
+
+const stageOf = await createDefaultStages(teamId);
 
 // [title, client, status, priority, member index, due in days, hours in review]
 const tasks = [
@@ -168,9 +296,9 @@ const tasks = [
 ];
 for (const [title, client, status, priority, m, due, hours] of tasks) {
   await db.query(
-    `INSERT INTO tasks (team_id, title, client, status, priority, assignee_id, created_by, due_date, submitted_at)
+    `INSERT INTO tasks (team_id, title, client, stage_id, priority, assignee_id, created_by, due_date, submitted_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, CURDATE() + INTERVAL ? DAY, ${hours === undefined ? 'NULL' : 'NOW() - INTERVAL ? HOUR'})`,
-    [teamId, title, client, status, priority, members[m], sara, due, ...(hours === undefined ? [] : [hours])],
+    [teamId, title, client, stageOf[status], priority, members[m], sara, due, ...(hours === undefined ? [] : [hours])],
   );
 }
 

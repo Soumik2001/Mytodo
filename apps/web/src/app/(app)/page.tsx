@@ -8,28 +8,29 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import {
   dueLabel,
+  inFocus,
   isOpen,
   overdueLabel,
   priorities,
-  statuses,
+  stageDot,
   waitingLabel,
+  type TaskFocus,
 } from "@/lib/data";
 import { useStore } from "@/lib/store";
 
 export default function DashboardPage() {
-  const { tasks, members, everyone, me, activity, moveTask } = useStore();
+  const { tasks, stages, members, everyone, me, activity, moveTask, approveStage, sendBackStage, setTaskFocus } =
+    useStore();
   const isManager = me.canManage;
   const memberOf = (id: number) => everyone.find((m) => m.id === id)!;
 
-  const open = tasks.filter((t) => isOpen(t.status));
+  const open = tasks.filter((t) => isOpen(t.kind));
   // Oldest submission first.
   const review = tasks
-    .filter((t) => t.status === "review")
+    .filter((t) => t.kind === "review")
     .sort((a, b) => (b.waiting ?? 0) - (a.waiting ?? 0));
-  // Deadlines the manager must chase: open work that is not already sitting in review.
-  const chase = open.filter((t) => t.status !== "review" && t.status !== "hold");
-  const overdue = chase.filter((t) => t.due < 0);
-  const dueSoon = chase.filter((t) => t.due >= 0 && t.due <= 4);
+  const overdue = tasks.filter((t) => inFocus(t, "overdue"));
+  const dueSoon = tasks.filter((t) => inFocus(t, "due"));
   const deadlines = [...overdue, ...dueSoon].sort((a, b) => a.due - b.due);
 
   // A member only receives their own tasks, so only their own row means anything.
@@ -41,17 +42,18 @@ export default function DashboardPage() {
         member: m,
         total: mine.length,
         counts: priorities.map((p) => mine.filter((t) => t.priority === p.key).length),
-        nearest: Math.min(...mine.filter((t) => t.status !== "hold").map((t) => t.due)),
+        nearest: Math.min(...mine.filter((t) => t.kind !== "hold").map((t) => t.due)),
       };
     })
     .sort((a, b) => b.total - a.total);
   const maxOpen = Math.max(1, ...workload.map((w) => w.total));
 
-  const summary = [
-    { label: "Waiting for review", value: review.length },
-    { label: "Overdue", value: overdue.length },
-    { label: "Due this week", value: dueSoon.length },
-    { label: "Open tasks", value: open.length },
+  // Each tile opens the board with its tasks highlighted.
+  const summary: { focus: TaskFocus; label: string; value: number }[] = [
+    { focus: "review", label: "Waiting for review", value: review.length },
+    { focus: "overdue", label: "Overdue", value: overdue.length },
+    { focus: "due", label: "Due this week", value: dueSoon.length },
+    { focus: "open", label: "Open tasks", value: open.length },
   ];
 
   return (
@@ -65,7 +67,13 @@ export default function DashboardPage() {
 
       <Panel className="mb-6 grid grid-cols-2 divide-x divide-y overflow-hidden lg:grid-cols-4 lg:divide-y-0">
         {summary.map((s) => (
-          <Link key={s.label} href="/tasks" className="p-4 transition-colors hover:bg-muted/60">
+          <Link
+            key={s.focus}
+            href="/tasks"
+            onClick={() => setTaskFocus(s.focus)}
+            title={`Show these ${s.value} on the task board`}
+            className="p-4 transition-colors hover:bg-muted/60"
+          >
             <p className="text-muted-foreground">{s.label}</p>
             <p className="mt-1 text-3xl font-semibold tracking-tight">{s.value}</p>
           </Link>
@@ -111,7 +119,9 @@ export default function DashboardPage() {
                     <div className={cn("flex gap-2 max-sm:w-full", !isManager && "hidden")}>
                       <Button
                         className="h-9 max-sm:h-10 max-sm:flex-1"
-                        onClick={() => moveTask(t.id, "completed")}
+                        disabled={!approveStage}
+                        title={approveStage && `Moves it to ${approveStage.name}`}
+                        onClick={() => approveStage && moveTask(t.id, approveStage.id)}
                       >
                         <Check />
                         Approve
@@ -119,7 +129,9 @@ export default function DashboardPage() {
                       <Button
                         variant="outline"
                         className="h-9 max-sm:h-10 max-sm:flex-1"
-                        onClick={() => moveTask(t.id, "revision")}
+                        disabled={!sendBackStage}
+                        title={sendBackStage && `Moves it to ${sendBackStage.name}`}
+                        onClick={() => sendBackStage && moveTask(t.id, sendBackStage.id)}
                       >
                         <Undo2 />
                         Send back
@@ -225,23 +237,23 @@ export default function DashboardPage() {
             )}
           </Panel>
 
-          <Panel title="Tasks by status">
+          <Panel title="Tasks by stage">
             <ul className="grid gap-3 p-4">
-              {statuses.map((s) => {
-                const count = tasks.filter((t) => t.status === s.key).length;
+              {stages.map((s) => {
+                const count = tasks.filter((t) => t.stageId === s.id).length;
                 return (
-                  <li key={s.key}>
+                  <li key={s.id}>
                     <div className="flex justify-between">
                       <span className="inline-flex items-center gap-2">
-                        <span aria-hidden className={cn("size-2 rounded-full", s.dot)} />
-                        {s.label}
+                        <span aria-hidden className={cn("size-2 rounded-full", stageDot(s))} />
+                        {s.name}
                       </span>
                       <span className="font-semibold">{count}</span>
                     </div>
                     <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted">
                       <div
-                        className={cn("h-full rounded-full", s.dot)}
-                        style={{ width: `${(count / tasks.length) * 100}%` }}
+                        className={cn("h-full rounded-full", stageDot(s))}
+                        style={{ width: `${tasks.length ? (count / tasks.length) * 100 : 0}%` }}
                       />
                     </div>
                   </li>

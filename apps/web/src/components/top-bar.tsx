@@ -14,6 +14,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { TeamSwitcher } from "@/components/team-switcher";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { cn } from "@/lib/utils";
 import { useStore } from "@/lib/store";
@@ -26,7 +27,7 @@ export function TopBar() {
 
   return (
     <header className="sticky top-0 z-30 flex h-14 items-center gap-2 border-b bg-background/85 px-4 backdrop-blur md:px-8">
-      <span className="truncate font-semibold">{me.teamName}</span>
+      <TeamSwitcher />
 
       {/* Search filters the task board; from any other page, Enter jumps there. */}
       <form

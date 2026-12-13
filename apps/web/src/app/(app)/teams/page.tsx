@@ -2,9 +2,10 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { KeyRound, MessageSquare, Pencil, UserPlus } from "lucide-react";
+import { Columns3, KeyRound, MessageSquare, Pencil, UserMinus, UserPlus } from "lucide-react";
 import { toast } from "sonner";
 import { MemberAvatar, PageHeader, Panel, selectClass } from "@/components/bits";
+import { StageEditor } from "@/components/stage-editor";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -30,8 +31,10 @@ const roleHelp: Record<Role, string> = {
 
 export default function TeamsPage() {
   const router = useRouter();
-  const { everyone, tasks, me, inviteMember, setRole, renameTeam, setActiveChat } = useStore();
-  const [dialog, setDialog] = useState<"invite" | "rename" | null>(null);
+  const { everyone, tasks, me, inviteMember, setRole, renameTeam, removeMember, setActiveChat } = useStore();
+  const people = everyone.filter((m) => !m.removed);
+  const [removing, setRemoving] = useState<{ id: number; name: string; invited?: boolean } | null>(null);
+  const [dialog, setDialog] = useState<"invite" | "rename" | "stages" | null>(null);
   const [link, setLink] = useState<{ name: string; url: string } | null>(null);
   // Only an admin may give or take away the admin role; a manager handles manager and member.
   const mayGrant = (role: Role) => me.role === "admin" || (me.role === "manager" && role !== "admin");
@@ -67,10 +70,14 @@ export default function TeamsPage() {
     <>
       <PageHeader
         title={me.teamName}
-        description={`${everyone.length} people, ${everyone.filter((m) => m.online).length} online now.`}
+        description={`${people.length} people, ${people.filter((m) => m.online).length} online now.`}
       >
         {me.canManage && (
           <>
+            <Button variant="outline" className="h-9 max-md:h-10" onClick={() => setDialog("stages")}>
+              <Columns3 />
+              Board stages
+            </Button>
             <Button variant="outline" className="h-9 max-md:h-10" onClick={() => setDialog("rename")}>
               <Pencil />
               Rename team
@@ -85,8 +92,8 @@ export default function TeamsPage() {
 
       <Panel>
         <ul className="divide-y">
-          {everyone.map((m) => {
-            const openTasks = tasks.filter((t) => t.assignee === m.id && isOpen(t.status)).length;
+          {people.map((m) => {
+            const openTasks = tasks.filter((t) => t.assignee === m.id && isOpen(t.kind)).length;
             const isMe = m.id === me.id;
             // Nobody changes their own role, and only an admin can change an admin's.
             const canChangeRole = me.canManage && !isMe && mayGrant(m.accessRole);
@@ -132,6 +139,19 @@ export default function TeamsPage() {
                   {me.canManage && m.accessRole === "member" && `, ${openTasks} open`}
                 </p>
                 <div className="flex gap-2">
+                  {/* Same rule as roles: only an admin can remove an admin. */}
+                  {canChangeRole && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="size-9 max-md:size-10"
+                      title={m.invited ? "Cancel this invite" : "Remove from the team"}
+                      aria-label={`${m.invited ? "Cancel the invite for" : "Remove"} ${m.name}${m.invited ? "" : " from the team"}`}
+                      onClick={() => setRemoving({ id: m.id, name: m.name, invited: m.invited })}
+                    >
+                      <UserMinus />
+                    </Button>
+                  )}
                   {me.canManage && !isMe && (
                     <Button
                       variant="ghost"
@@ -166,6 +186,37 @@ export default function TeamsPage() {
         </ul>
       </Panel>
 
+      {dialog === "stages" && <StageEditor onClose={() => setDialog(null)} />}
+
+      <Dialog open={!!removing} onOpenChange={(o) => !o && setRemoving(null)}>
+        {removing && (
+          <DialogContent className="sm:max-w-sm">
+            <DialogHeader>
+              <DialogTitle>{removing.invited ? `Cancel the invite for ${removing.name}?` : `Remove ${removing.name} from the team?`}</DialogTitle>
+              <DialogDescription>
+                {removing.invited
+                  ? "They will not be able to join with the link you sent."
+                  : "They lose access to this team straight away. Their tasks, comments and messages stay, and you can reassign their open tasks on the board. You can add them back later by inviting the same email."}
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setRemoving(null)}>
+                Keep them
+              </Button>
+              <Button
+                variant="destructive"
+                onClick={() => {
+                  removeMember(removing.id);
+                  setRemoving(null);
+                }}
+              >
+                {removing.invited ? "Cancel invite" : "Remove"}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        )}
+      </Dialog>
+
       <Dialog open={dialog === "rename"} onOpenChange={(o) => !o && setDialog(null)}>
         <DialogContent className="sm:max-w-sm">
           <form onSubmit={rename} className="grid gap-4">
@@ -194,6 +245,7 @@ export default function TeamsPage() {
               <DialogTitle>Invite a member</DialogTitle>
               <DialogDescription>
                 After adding them, use the key icon on their row to get a first sign-in link to send them.
+                Someone who already has an account in another team is added straight away and keeps their own sign-in.
               </DialogDescription>
             </DialogHeader>
             <div className="grid gap-1.5">

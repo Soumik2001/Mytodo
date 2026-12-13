@@ -68,14 +68,15 @@ export class FeedController {
   async reads(@CurrentUser() user: AuthUser) {
     const [rows, [me]] = await Promise.all([
       this.db.query<{ chat_key: string; last_message_id: number }>(
-        'SELECT chat_key, last_message_id FROM chat_reads WHERE user_id = ?',
-        [user.id],
+        'SELECT chat_key, last_message_id FROM chat_reads WHERE user_id = ? AND chat_key LIKE ?',
+        [user.id, `t${user.teamId}:%`],
       ),
       this.db.query<{ chat_read_floor: number }>('SELECT chat_read_floor FROM users WHERE id = ?', [user.id]),
     ]);
     return {
       floor: me?.chat_read_floor ?? 0,
-      reads: Object.fromEntries(rows.map((r) => [r.chat_key, r.last_message_id])),
+      // Stored as "t<team id>:team" or "t<team id>:<user id>"; the web app gets the part after the colon.
+      reads: Object.fromEntries(rows.map((r) => [r.chat_key.split(':')[1], r.last_message_id])),
     };
   }
 
@@ -83,7 +84,7 @@ export class FeedController {
   @Post('messages/read')
   @HttpCode(200)
   async markChatRead(@CurrentUser() user: AuthUser, @Body() body: Record<string, unknown>) {
-    const chat = body.chat === 'team' ? 'team' : String(int(body.chat, 'Chat'));
+    const chat = `t${user.teamId}:${body.chat === 'team' ? 'team' : int(body.chat, 'Chat')}`;
     const messageId = int(body.messageId, 'Message');
     await this.db.run(
       `INSERT INTO chat_reads (user_id, chat_key, last_message_id) VALUES (?, ?, ?)
@@ -104,10 +105,7 @@ export class FeedController {
     const recipient = body.to === 'team' ? null : int(body.to, 'Recipient');
 
     if (recipient !== null) {
-      const [member] = await this.db.query('SELECT 1 FROM team_members WHERE team_id = ? AND user_id = ?', [
-        user.teamId,
-        recipient,
-      ]);
+      const member = await this.team.activeMember(user.teamId, recipient);
       if (!member) throw new NotFoundException('That member is not in your team');
     }
 
@@ -122,7 +120,7 @@ export class FeedController {
       this.realtime.toTeam(user.teamId, 'message', event);
       // Teammates who do not have the app open get a push instead.
       const others = await this.db.query<{ user_id: number }>(
-        'SELECT user_id FROM team_members WHERE team_id = ? AND user_id <> ?',
+        'SELECT user_id FROM team_members WHERE team_id = ? AND removed_at IS NULL AND user_id <> ?',
         [user.teamId, user.id],
       );
       for (const { user_id } of others) {

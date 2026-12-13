@@ -3,6 +3,7 @@ import {
   Body,
   ConflictException,
   Controller,
+  Delete,
   Get,
   ForbiddenException,
   HttpCode,
@@ -34,13 +35,16 @@ export class MembersController {
     private readonly realtime: RealtimeGateway,
   ) {}
 
-  /** Everyone in the team, the signed-in user included. */
+  /**
+   * Everyone in the team, the signed-in user included. People who were removed are listed too,
+   * marked `removed`, so their old tasks and messages can still show a name.
+   */
   @Get()
   async list(@CurrentUser() user: AuthUser) {
     const members = await this.db.query<{ id: number }>(
       `SELECT u.id, u.name, u.email, u.job_title AS jobTitle, tm.role,
               u.last_seen_at AS lastSeenAt, u.password_hash IS NULL AS invited,
-              u.avatar_file_id AS avatarFileId
+              u.avatar_file_id AS avatarFileId, tm.removed_at IS NOT NULL AS removed
          FROM team_members tm JOIN users u ON u.id = tm.user_id
         WHERE tm.team_id = ?
         ORDER BY tm.joined_at, u.id`,
@@ -50,8 +54,11 @@ export class MembersController {
     return members.map((m) => ({ ...m, online: this.realtime.isOnline(m.id) }));
   }
 
-  // shortcut: an invited member is created without a password and cannot sign in yet.
-  // Add the emailed invite link and set-password page with the email feature.
+  /**
+   * Adds someone to the team. A new person is created without a password; the manager gives them
+   * a first sign-in link (reset-link below). Someone who already has an account, for example in
+   * another team, is simply added to this one and keeps their own sign-in.
+   */
   @Post('invite')
   async invite(@CurrentUser() user: AuthUser, @Body() body: Record<string, unknown>) {
     requireManager(user);
@@ -62,8 +69,19 @@ export class MembersController {
     requireMayGrant(user, role);
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new BadRequestException("That email does not look right");
 
-    const [existing] = await this.db.query('SELECT id FROM users WHERE email = ?', [email]);
-    if (existing) throw new ConflictException('Someone with that email already exists');
+    const [existing] = await this.db.query<{ id: number; name: string }>('SELECT id, name FROM users WHERE email = ?', [email]);
+    if (existing) {
+      if (await this.team.activeMember(user.teamId, existing.id)) throw new ConflictException('That person is already in this team');
+      // Also brings back someone who was removed earlier.
+      await this.db.run(
+        `INSERT INTO team_members (team_id, user_id, role) VALUES (?, ?, ?)
+         ON DUPLICATE KEY UPDATE role = VALUES(role), removed_at = NULL, joined_at = NOW()`,
+        [user.teamId, existing.id, role],
+      );
+      await this.team.logActivity(user.teamId, user.id, `added ${existing.name} to the team`);
+      await this.team.notify(existing.id, 'tasks', `${user.name} added you to ${user.teamName}`, '/');
+      return { id: existing.id, existing: true };
+    }
 
     const created = await this.db.run('INSERT INTO users (name, email, job_title) VALUES (?, ?, ?)', [
       name,
@@ -79,16 +97,35 @@ export class MembersController {
     return { id: created.insertId };
   }
 
+  /**
+   * Removes someone from the team, or cancels an invite. They lose access to this team at once.
+   * Their tasks and messages stay; open tasks should be reassigned from the board.
+   */
+  @Delete(':id')
+  async remove(@CurrentUser() user: AuthUser, @Param('id') idParam: string) {
+    const id = int(idParam, 'Member id');
+    if (id === user.id) throw new ForbiddenException('You cannot remove yourself');
+    const member = await this.team.activeMember(user.teamId, id);
+    if (!member) throw new NotFoundException('That member is not in your team');
+    requireMayGrant(user, member.role); // only an admin can remove an admin
+    await this.db.run('UPDATE team_members SET removed_at = NOW() WHERE team_id = ? AND user_id = ?', [user.teamId, id]);
+    const [{ open }] = await this.db.query<{ open: number }>(
+      `SELECT COUNT(*) AS open FROM tasks t JOIN team_stages s ON s.id = t.stage_id
+        WHERE t.team_id = ? AND t.assignee_id = ? AND s.kind <> 'done'`,
+      [user.teamId, id],
+    );
+    await this.team.logActivity(user.teamId, user.id, `removed ${member.name} from the team`);
+    this.realtime.toUser(id, 'changed'); // their open pages reload and find they are out
+    return { name: member.name, openTasks: open };
+  }
+
   /** Changes someone's role in the team. Nobody can change their own, so a team never loses its last admin. */
   @Patch(':id/role')
   async setRole(@CurrentUser() user: AuthUser, @Param('id') idParam: string, @Body() body: Record<string, unknown>) {
     const id = int(idParam, 'Member id');
     const role = oneOf(body.role, 'Role', ROLES);
     if (id === user.id) throw new ForbiddenException('You cannot change your own role');
-    const [member] = await this.db.query<{ name: string; role: Role }>(
-      `SELECT u.name, tm.role FROM team_members tm JOIN users u ON u.id = tm.user_id WHERE tm.team_id = ? AND tm.user_id = ?`,
-      [user.teamId, id],
-    );
+    const member = await this.team.activeMember(user.teamId, id);
     if (!member) throw new NotFoundException('That member is not in your team');
     requireMayGrant(user, role, member.role);
     if (member.role !== role) {
@@ -108,10 +145,7 @@ export class MembersController {
   async resetLink(@CurrentUser() user: AuthUser, @Param('id') idParam: string) {
     requireManager(user);
     const id = int(idParam, 'Member id');
-    const [member] = await this.db.query<{ name: string }>(
-      `SELECT u.name FROM team_members tm JOIN users u ON u.id = tm.user_id WHERE tm.team_id = ? AND tm.user_id = ?`,
-      [user.teamId, id],
-    );
+    const member = await this.team.activeMember(user.teamId, id);
     if (!member) throw new NotFoundException('That member is not in your team');
     const token = randomBytes(32).toString('hex');
     await this.db.run(

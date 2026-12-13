@@ -3,6 +3,7 @@ import {
   Body,
   Controller,
   Delete,
+  ForbiddenException,
   Get,
   HttpCode,
   HttpException,
@@ -86,6 +87,12 @@ export class AuthController {
       }
     }
     failures.delete(email);
+
+    const [membership] = await this.db.query(
+      'SELECT 1 FROM team_members WHERE user_id = ? AND removed_at IS NULL LIMIT 1',
+      [user.id],
+    );
+    if (!membership) throw new ForbiddenException('You are not in any team. Ask a manager to add you.');
 
     const token = randomBytes(32).toString('hex');
     await this.db.run(

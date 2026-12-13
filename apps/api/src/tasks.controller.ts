@@ -2,8 +2,10 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   ForbiddenException,
   Get,
+  HttpCode,
   NotFoundException,
   Param,
   Patch,
@@ -12,31 +14,32 @@ import {
 import { canManage, CurrentUser, requireManager, type AuthUser } from './auth/auth.guard.js';
 import { Db } from './db.js';
 import { FilesService } from './files.service.js';
+import { memberMayMove, type StageKind } from './stages.js';
 import { TeamService } from './team.service.js';
 import { int, oneOf, text } from './validate.js';
 
-const STATUS_LABELS = {
-  assigned: 'Work Assigned',
-  progress: 'In Progress',
-  review: 'In Review',
-  revision: 'Revision',
-  completed: 'Completed',
-  submitted: 'Submitted to Client',
-  hold: 'On Hold',
-} as const;
-type Status = keyof typeof STATUS_LABELS;
-const STATUSES = Object.keys(STATUS_LABELS) as Status[];
 const PRIORITIES = ['urgent', 'high', 'medium', 'low'] as const;
 
-// What a member may do with their own task. A manager may make any move.
-const MEMBER_MOVES: Partial<Record<Status, Status[]>> = {
-  assigned: ['progress'],
-  progress: ['review'],
-  revision: ['progress'],
+const TASK_COLUMNS = `t.id, t.title, COALESCE(t.description, '') AS description, t.client, t.stage_id AS stageId,
+  t.priority, t.assignee_id AS assignee, t.due_date AS dueDate, t.submitted_at AS submittedAt`;
+
+type TaskRow = {
+  id: number;
+  title: string;
+  stageId: number;
+  stageName: string;
+  stageKind: StageKind;
+  assigneeId: number;
+  createdBy: number;
 };
 
-const TASK_COLUMNS = `id, title, client, status, priority, assignee_id AS assignee,
-  due_date AS dueDate, submitted_at AS submittedAt`;
+function dueDate(value: unknown) {
+  const date = text(value, 'Due date', 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date))) {
+    throw new BadRequestException('Due date must look like 2026-12-31');
+  }
+  return date;
+}
 
 @Controller('tasks')
 export class TasksController {
@@ -46,58 +49,89 @@ export class TasksController {
     private readonly files: FilesService,
   ) {}
 
+  /**
+   * A task the user may see and act on: any task in the team for a manager or admin, only their
+   * own for a member. To a member, someone else's task does not exist.
+   */
+  private async find(idParam: string, user: AuthUser): Promise<TaskRow> {
+    const [task] = await this.db.query<TaskRow>(
+      `SELECT t.id, t.title, t.stage_id AS stageId, s.name AS stageName, s.kind AS stageKind,
+              t.assignee_id AS assigneeId, t.created_by AS createdBy
+         FROM tasks t JOIN team_stages s ON s.id = t.stage_id
+        WHERE t.id = ? AND t.team_id = ?`,
+      [int(idParam, 'Task id'), user.teamId],
+    );
+    if (!task || (!canManage(user) && task.assigneeId !== user.id)) throw new NotFoundException('Task not found');
+    return task;
+  }
+
+  /** Tells the other people involved in a task (its assignee and whoever created it), except the one acting. */
+  private async notifyOthers(task: TaskRow, user: AuthUser, message: string) {
+    const others = new Set([task.assigneeId, task.createdBy]);
+    others.delete(user.id);
+    for (const id of others) {
+      if (await this.team.activeMember(user.teamId, id)) await this.team.notify(id, 'tasks', message, '/tasks');
+    }
+  }
+
+  // shortcut: every task comes with its files and comments in one response, which keeps the board
+  // live with a single reload. Load comments per task instead if a team's history grows large.
   /** Managers and admins get the whole team's tasks. A member gets only the tasks assigned to them. */
   @Get()
   async list(@CurrentUser() user: AuthUser) {
-    const own = canManage(user) ? '' : ' AND assignee_id = ?';
+    const own = canManage(user) ? '' : ' AND t.assignee_id = ?';
     const params = canManage(user) ? [user.teamId] : [user.teamId, user.id];
-    const [tasks, files] = await Promise.all([
-      this.db.query<{ id: number }>(`SELECT ${TASK_COLUMNS} FROM tasks WHERE team_id = ?${own} ORDER BY id`, params),
+    const [tasks, files, comments] = await Promise.all([
+      this.db.query<{ id: number }>(`SELECT ${TASK_COLUMNS} FROM tasks t WHERE t.team_id = ?${own} ORDER BY t.id`, params),
       this.db.query<{ taskId: number }>(
-        `SELECT tf.task_id AS taskId, f.id, f.original_name AS name, f.mime_type AS mime, f.size_bytes AS size
-           FROM task_files tf JOIN files f ON f.id = tf.file_id
-          WHERE f.team_id = ? ORDER BY f.id`,
-        [user.teamId],
+        `SELECT tf.task_id AS taskId, f.id, f.original_name AS name, f.mime_type AS mime, f.size_bytes AS size,
+                f.uploader_id AS uploaderId
+           FROM task_files tf JOIN files f ON f.id = tf.file_id JOIN tasks t ON t.id = tf.task_id
+          WHERE t.team_id = ?${own} ORDER BY f.id`,
+        params,
+      ),
+      this.db.query<{ taskId: number }>(
+        `SELECT c.task_id AS taskId, c.id, c.user_id AS userId, c.body, c.created_at AS createdAt
+           FROM task_comments c JOIN tasks t ON t.id = c.task_id
+          WHERE t.team_id = ?${own} ORDER BY c.id`,
+        params,
       ),
     ]);
-    return tasks.map((t) => ({
-      ...t,
-      files: files.filter((f) => f.taskId === t.id).map(({ taskId: _, ...file }) => file),
-    }));
+    const of = <T extends { taskId: number }>(rows: T[], id: number) =>
+      rows.filter((r) => r.taskId === id).map(({ taskId: _, ...rest }) => rest);
+    return tasks.map((t) => ({ ...t, files: of(files, t.id), comments: of(comments, t.id) }));
   }
 
   @Post()
   async create(@CurrentUser() user: AuthUser, @Body() body: Record<string, unknown>) {
     requireManager(user);
     const title = text(body.title, 'Title', 200);
+    const description = text(body.description, 'Description', 10_000, false);
     const client = text(body.client, 'Client', 120, false);
     const priority = oneOf(body.priority, 'Priority', PRIORITIES);
     const assignee = int(body.assignee, 'Assignee');
-    const dueDate = text(body.dueDate, 'Due date', 10);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(dueDate) || Number.isNaN(Date.parse(dueDate))) {
-      throw new BadRequestException("Due date must look like 2026-12-31");
-    }
+    const due = dueDate(body.dueDate);
 
     // Attachments are files the manager uploaded through POST /files just before creating the task.
     const fileIds = Array.isArray(body.fileIds) ? body.fileIds.slice(0, 10) : [];
     const attachments = await Promise.all(fileIds.map((id) => this.files.findOwn(int(id, 'File'), user)));
 
-    const [member] = await this.db.query<{ name: string }>(
-      `SELECT u.name FROM team_members tm JOIN users u ON u.id = tm.user_id
-        WHERE tm.team_id = ? AND tm.user_id = ?`,
-      [user.teamId, assignee],
-    );
+    const member = await this.team.activeMember(user.teamId, assignee);
     if (!member) throw new NotFoundException('That member is not in your team');
+    // A new task starts in the team's first "not started" stage.
+    const first = (await this.team.stages(user.teamId)).find((s) => s.kind === 'todo');
+    if (!first) throw new BadRequestException('This team has no "not started" stage. Add one in the workflow settings.');
 
     const result = await this.db.run(
-      `INSERT INTO tasks (team_id, title, client, priority, assignee_id, created_by, due_date)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      [user.teamId, title, client, priority, assignee, user.id, dueDate],
+      `INSERT INTO tasks (team_id, title, description, client, priority, assignee_id, created_by, due_date, stage_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [user.teamId, title, description || null, client, priority, assignee, user.id, due, first.id],
     );
-    await this.db.run(
-      "INSERT INTO task_status_history (task_id, to_status, changed_by) VALUES (?, 'assigned', ?)",
-      [result.insertId, user.id],
-    );
+    await this.db.run('INSERT INTO task_status_history (task_id, to_status, changed_by) VALUES (?, ?, ?)', [
+      result.insertId,
+      first.name,
+      user.id,
+    ]);
     if (attachments.length) {
       await this.db.run('INSERT INTO task_files (task_id, file_id) VALUES ?', [
         attachments.map((f) => [result.insertId, f.id]),
@@ -108,38 +142,127 @@ export class TasksController {
     return { id: result.insertId };
   }
 
+  /**
+   * Changes a task. `stageId` moves it on the board, which a member may do with their own task
+   * within the limits of memberMayMove. Every other field is for managers and admins only.
+   */
   @Patch(':id')
-  async move(@CurrentUser() user: AuthUser, @Param('id') idParam: string, @Body() body: Record<string, unknown>) {
-    const id = int(idParam, 'Task id');
-    const status = oneOf(body.status, 'Status', STATUSES);
+  async update(@CurrentUser() user: AuthUser, @Param('id') idParam: string, @Body() body: Record<string, unknown>) {
+    const task = await this.find(idParam, user);
+    const editing = ['title', 'description', 'client', 'priority', 'assignee', 'dueDate'].filter((k) => k in body);
 
-    const [task] = await this.db.query<{ title: string; status: Status; assignee_id: number }>(
-      'SELECT title, status, assignee_id FROM tasks WHERE id = ? AND team_id = ?',
-      [id, user.teamId],
-    );
-    // A member cannot see other people's tasks, so to them such a task does not exist.
-    if (!task || (!canManage(user) && task.assignee_id !== user.id)) throw new NotFoundException('Task not found');
-    if (task.status === status) return { ok: true };
-
-    if (!canManage(user) && !MEMBER_MOVES[task.status]?.includes(status)) {
-      throw new ForbiddenException('Only a manager can make this move');
+    if (editing.length) {
+      requireManager(user);
+      const set: string[] = [];
+      const values: unknown[] = [];
+      if ('title' in body) (set.push('title = ?'), values.push(text(body.title, 'Title', 200)));
+      if ('description' in body) (set.push('description = ?'), values.push(text(body.description, 'Description', 10_000, false) || null));
+      if ('client' in body) (set.push('client = ?'), values.push(text(body.client, 'Client', 120, false)));
+      if ('priority' in body) (set.push('priority = ?'), values.push(oneOf(body.priority, 'Priority', PRIORITIES)));
+      if ('dueDate' in body) (set.push('due_date = ?'), values.push(dueDate(body.dueDate)));
+      let newAssignee: { id: number; name: string } | null = null;
+      if ('assignee' in body) {
+        const id = int(body.assignee, 'Assignee');
+        const member = await this.team.activeMember(user.teamId, id);
+        if (!member) throw new NotFoundException('That member is not in your team');
+        set.push('assignee_id = ?');
+        values.push(id);
+        if (id !== task.assigneeId) newAssignee = { id, name: member.name };
+      }
+      await this.db.run(`UPDATE tasks SET ${set.join(', ')} WHERE id = ?`, [...values, task.id]);
+      const title = 'title' in body ? String(values[0]) : task.title;
+      if (newAssignee) {
+        await this.team.logActivity(user.teamId, user.id, `reassigned “${title}” to ${newAssignee.name}`, task.id);
+        if (newAssignee.id !== user.id) await this.team.notify(newAssignee.id, 'tasks', `${user.name} assigned you “${title}”`, '/tasks');
+      } else {
+        await this.team.logActivity(user.teamId, user.id, `edited “${title}”`, task.id);
+        await this.notifyOthers(task, user, `${user.name} edited “${title}”`);
+      }
     }
 
-    await this.db.run(
-      `UPDATE tasks SET status = ?, submitted_at = ${status === 'review' ? 'NOW()' : 'NULL'} WHERE id = ?`,
-      [status, id],
-    );
-    await this.db.run(
-      'INSERT INTO task_status_history (task_id, from_status, to_status, changed_by) VALUES (?, ?, ?, ?)',
-      [id, task.status, status, user.id],
-    );
-    await this.team.logActivity(user.teamId, user.id, `moved “${task.title}” to ${STATUS_LABELS[status]}`, id);
-
-    if (status === 'review') {
-      await this.team.notifyManagers(user.teamId, user.id, `${user.name} submitted “${task.title}” for review`, '/');
-    } else if (task.assignee_id !== user.id) {
-      await this.team.notify(task.assignee_id, 'tasks', `“${task.title}” was moved to ${STATUS_LABELS[status]}`, '/tasks');
+    if ('stageId' in body) {
+      const stageId = int(body.stageId, 'Stage');
+      const stage = (await this.team.stages(user.teamId)).find((s) => s.id === stageId);
+      if (!stage) throw new NotFoundException('That stage is not on this team\'s board');
+      if (stage.id !== task.stageId) {
+        if (!canManage(user) && !memberMayMove(task.stageKind, stage.kind)) {
+          throw new ForbiddenException('Only a manager can make this move');
+        }
+        await this.db.run(
+          `UPDATE tasks SET stage_id = ?, submitted_at = ${stage.kind === 'review' ? 'NOW()' : 'NULL'} WHERE id = ?`,
+          [stage.id, task.id],
+        );
+        await this.db.run(
+          'INSERT INTO task_status_history (task_id, from_status, to_status, changed_by) VALUES (?, ?, ?, ?)',
+          [task.id, task.stageName, stage.name, user.id],
+        );
+        await this.team.logActivity(user.teamId, user.id, `moved “${task.title}” to ${stage.name}`, task.id);
+        if (stage.kind === 'review') {
+          await this.team.notifyManagers(user.teamId, user.id, `${user.name} submitted “${task.title}” for review`, '/');
+        } else if (task.assigneeId !== user.id && (await this.team.activeMember(user.teamId, task.assigneeId))) {
+          await this.team.notify(task.assigneeId, 'tasks', `“${task.title}” was moved to ${stage.name}`, '/tasks');
+        }
+      }
     }
+    return { ok: true };
+  }
+
+  @Delete(':id')
+  async remove(@CurrentUser() user: AuthUser, @Param('id') idParam: string) {
+    requireManager(user);
+    const task = await this.find(idParam, user);
+    const attached = await this.db.query<{ file_id: number }>('SELECT file_id FROM task_files WHERE task_id = ?', [task.id]);
+    await this.db.run('DELETE FROM tasks WHERE id = ?', [task.id]); // comments, history and file links go with it
+    for (const { file_id } of attached) {
+      const file = await this.files.find(file_id, user).catch(() => null);
+      if (file) await this.files.remove(file);
+    }
+    await this.team.logActivity(user.teamId, user.id, `deleted “${task.title}”`);
+    return { ok: true };
+  }
+
+  @Post(':id/comments')
+  async comment(@CurrentUser() user: AuthUser, @Param('id') idParam: string, @Body() body: Record<string, unknown>) {
+    const task = await this.find(idParam, user);
+    const comment = text(body.body, 'Comment', 5000);
+    const result = await this.db.run('INSERT INTO task_comments (task_id, user_id, body) VALUES (?, ?, ?)', [
+      task.id,
+      user.id,
+      comment,
+    ]);
+    await this.team.logActivity(user.teamId, user.id, `commented on “${task.title}”`, task.id);
+    await this.notifyOthers(task, user, `${user.name} commented on “${task.title}”`);
+    return { id: result.insertId };
+  }
+
+  /** Adds files (uploaded through POST /files) to a task. A member can do this on their own task, for example to hand in finished work. */
+  @Post(':id/files')
+  @HttpCode(200)
+  async attach(@CurrentUser() user: AuthUser, @Param('id') idParam: string, @Body() body: Record<string, unknown>) {
+    const task = await this.find(idParam, user);
+    if (!Array.isArray(body.fileIds) || body.fileIds.length === 0) throw new BadRequestException('Choose at least one file');
+    const [{ n }] = await this.db.query<{ n: number }>('SELECT COUNT(*) AS n FROM task_files WHERE task_id = ?', [task.id]);
+    if (n + body.fileIds.length > 30) throw new BadRequestException('A task can have at most 30 attachments');
+    const attachments = await Promise.all(body.fileIds.map((id) => this.files.findOwn(int(id, 'File'), user)));
+    await this.db.run('INSERT IGNORE INTO task_files (task_id, file_id) VALUES ?', [attachments.map((f) => [task.id, f.id])]);
+    const what = attachments.length === 1 ? `“${attachments[0].name}”` : `${attachments.length} files`;
+    await this.team.logActivity(user.teamId, user.id, `attached ${what} to “${task.title}”`, task.id);
+    await this.notifyOthers(task, user, `${user.name} attached ${what} to “${task.title}”`);
+    return { ok: true };
+  }
+
+  /** Removes an attachment. A manager or admin can remove any; a member only the ones they added. */
+  @Delete(':id/files/:fileId')
+  async detach(@CurrentUser() user: AuthUser, @Param('id') idParam: string, @Param('fileId') fileParam: string) {
+    const task = await this.find(idParam, user);
+    const file = await this.files.find(int(fileParam, 'File id'), user);
+    const [linked] = await this.db.query('SELECT 1 FROM task_files WHERE task_id = ? AND file_id = ?', [task.id, file.id]);
+    if (!linked) throw new NotFoundException('That file is not attached to this task');
+    if (!canManage(user) && file.uploaderId !== user.id) {
+      throw new ForbiddenException('You can only remove attachments you added');
+    }
+    await this.files.remove(file); // deleting the file row removes the link too
+    await this.team.logActivity(user.teamId, user.id, `removed “${file.name}” from “${task.title}”`, task.id);
     return { ok: true };
   }
 }

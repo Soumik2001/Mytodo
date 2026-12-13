@@ -27,7 +27,7 @@ export function Sidebar() {
   const pathname = usePathname();
   const { tasks, totalUnread } = useStore();
   const counts: Record<string, number> = {
-    "/": tasks.filter((t) => t.status === "review").length,
+    "/": tasks.filter((t) => t.kind === "review").length,
     "/chat": totalUnread,
   };
 

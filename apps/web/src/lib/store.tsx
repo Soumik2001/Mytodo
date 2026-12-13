@@ -13,12 +13,10 @@ import {
   dateInDays,
   daysUntil,
   fileUrl,
-  statuses,
   timeAgo,
   tintFor,
   type Activity,
   type ChatKey,
-  type FileInfo,
   type Me,
   type Member,
   type NotifyPrefs,
@@ -26,16 +24,20 @@ import {
   type Message,
   type Notice,
   type Priority,
-  type Status,
+  type Stage,
   type Task,
+  type TaskFile,
+  type TaskFocus,
 } from "@/lib/data";
 
 type Data = {
   me: Me;
+  /** The columns of this team's board, in order. */
+  stages: Stage[];
   tasks: Task[];
   /** The whole team, managers and the signed-in user included. Use it to look a person up by id. */
   everyone: Member[];
-  /** The people tasks are assigned to: everyone whose role is member. */
+  /** The people tasks are assigned to: everyone whose role is member and who is still in the team. */
   members: Member[];
   activity: Activity[];
   notices: Notice[];
@@ -55,10 +57,25 @@ type Store = Data & {
   sendTyping: (chat: ChatKey) => void;
   query: string;
   setQuery: (q: string) => void;
+  /** Set by a dashboard tile just before going to the board, which highlights that group once. */
+  taskFocus: TaskFocus | null;
+  setTaskFocus: (focus: TaskFocus | null) => void;
   activeChat: ChatKey;
   setActiveChat: (chat: ChatKey) => void;
-  moveTask: (id: number, status: Status) => void;
-  addTask: (task: Omit<Task, "id" | "status" | "waiting" | "files">, files: File[]) => void;
+  moveTask: (id: number, stageId: number) => void;
+  /** Where "Approve" and "Send back" put a task: the first finished stage, and the first working stage after review. */
+  approveStage: Stage | undefined;
+  sendBackStage: Stage | undefined;
+  addTask: (task: NewTask, files: File[]) => void;
+  updateTask: (id: number, changes: Partial<NewTask>) => void;
+  deleteTask: (id: number) => void;
+  addComment: (taskId: number, body: string) => Promise<void>;
+  attachToTask: (taskId: number, files: File[]) => void;
+  detachFromTask: (taskId: number, fileId: number) => void;
+  saveStages: (stages: StageInput[]) => Promise<boolean>;
+  switchTeam: (teamId: number) => void;
+  createTeam: (name: string) => void;
+  removeMember: (memberId: number) => void;
   inviteMember: (name: string, email: string, jobTitle: string, role: Role) => void;
   setRole: (memberId: number, role: Role) => void;
   renameTeam: (name: string) => void;
@@ -73,6 +90,11 @@ type Store = Data & {
   signOut: () => void;
 };
 
+/** What a manager fills in for a task. `due` is days from today. */
+export type NewTask = Pick<Task, "title" | "description" | "client" | "priority" | "assignee" | "due">;
+/** A stage as the workflow editor sends it: no id means a new stage. */
+export type StageInput = Pick<Stage, "name" | "color" | "kind"> & { id?: number };
+
 type MessageEvent = {
   senderId: number;
   senderName: string;
@@ -85,13 +107,15 @@ type MessageEvent = {
 type ApiTask = {
   id: number;
   title: string;
+  description: string;
   client: string;
-  status: Status;
+  stageId: number;
   priority: Priority;
   assignee: number;
   dueDate: string;
   submittedAt: string | null;
-  files: FileInfo[];
+  files: TaskFile[];
+  comments: { id: number; userId: number; body: string; createdAt: string }[];
 };
 type ApiMember = {
   id: number;
@@ -103,6 +127,7 @@ type ApiMember = {
   role: Role;
   online: boolean; // has a live socket connection
   avatarFileId: number | null;
+  removed: number;
 };
 type ApiActivity = { id: number; userId: number; name: string; text: string; createdAt: string };
 type ApiNotice = { id: number; text: string; href: string; isRead: number; createdAt: string };
@@ -119,13 +144,18 @@ type ApiMessage = {
 };
 
 async function load(): Promise<Data> {
-  const apiMe = await api<Me & { avatarFileId: number | null }>("/auth/me");
+  const [apiMe, teams] = await Promise.all([
+    api<Me & { avatarFileId: number | null }>("/auth/me"),
+    api<Me["teams"]>("/team/mine"),
+  ]);
   const me: Me = {
     ...apiMe,
+    teams,
     avatar: apiMe.avatarFileId ? fileUrl(apiMe.avatarFileId) : undefined,
     canManage: apiMe.role !== "member",
   };
-  const [tasks, team, activity, notices, messages, read] = await Promise.all([
+  const [stages, tasks, team, activity, notices, messages, read] = await Promise.all([
+    api<Stage[]>("/team/stages"),
     api<ApiTask[]>("/tasks"),
     api<ApiMember[]>("/members"),
     api<ApiActivity[]>("/activity"),
@@ -157,11 +187,14 @@ async function load(): Promise<Data> {
 
   return {
     me,
+    stages,
     tasks: tasks.map((t) => ({
       id: t.id,
       title: t.title,
+      description: t.description,
       client: t.client,
-      status: t.status,
+      stageId: t.stageId,
+      kind: stages.find((s) => s.id === t.stageId)?.kind ?? "todo",
       priority: t.priority,
       assignee: t.assignee,
       due: daysUntil(t.dueDate),
@@ -169,6 +202,7 @@ async function load(): Promise<Data> {
         ? Math.floor((Date.now() - new Date(t.submittedAt).getTime()) / 3_600_000)
         : undefined,
       files: t.files,
+      comments: t.comments.map((c) => ({ id: c.id, userId: c.userId, body: c.body, when: timeAgo(c.createdAt) })),
     })),
     ...splitTeam(team.map((m) => {
       const online = m.online;
@@ -178,7 +212,9 @@ async function load(): Promise<Data> {
         email: m.email,
         role: m.jobTitle,
         online,
-        seen: m.invited
+        seen: m.removed
+          ? "Removed from the team"
+          : m.invited
           ? "Invite sent"
           : online
             ? "Online"
@@ -188,6 +224,7 @@ async function load(): Promise<Data> {
         tint: tintFor(m.id),
         avatar: m.avatarFileId ? fileUrl(m.avatarFileId) : undefined,
         invited: !!m.invited,
+        removed: !!m.removed,
         accessRole: m.role,
         isManager: m.role !== "member",
       };
@@ -223,7 +260,7 @@ function sendTyping(chat: ChatKey) {
 }
 
 function splitTeam(everyone: (Member & { isManager: boolean })[]) {
-  return { everyone, members: everyone.filter((m) => !m.isManager) };
+  return { everyone, members: everyone.filter((m) => !m.isManager && !m.removed) };
 }
 
 const StoreContext = createContext<Store | null>(null);
@@ -234,6 +271,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
   const [activeChat, setActiveChat] = useState<ChatKey>("team");
+  const [taskFocus, setTaskFocus] = useState<TaskFocus | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -273,7 +311,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     document.title = totalUnread > 0 ? `(${totalUnread}) Mytodo` : "Mytodo";
   }, [totalUnread]);
 
+  // The socket belongs to one user in one team, so it is reopened when either changes.
   const myId = data?.me.id;
+  const myTeamId = data?.me.teamId;
   useEffect(() => {
     if (myId === undefined) return;
     const socket = io(apiOrigin(), { withCredentials: true });
@@ -319,13 +359,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       socket.disconnect();
       liveSocket = null;
     };
-  }, [myId, refresh, router]);
+  }, [myId, myTeamId, refresh, router]);
 
   const store = useMemo<Store | null>(() => {
     if (!data) return null;
 
     // Send a change, say what happened in a toast, then reload so the page shows what the database holds.
-    const change = async (path: string, method: "POST" | "PATCH", body: unknown, done?: string) => {
+    const change = async (path: string, method: "POST" | "PATCH" | "DELETE", body: unknown, done?: string) => {
       try {
         await api(path, { method, body });
         if (done) toast.success(done);
@@ -356,15 +396,85 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       sendTyping,
       query,
       setQuery,
+      taskFocus,
+      setTaskFocus,
       activeChat,
       setActiveChat,
-      moveTask(id, status) {
+      moveTask(id, stageId) {
         const task = data.tasks.find((t) => t.id === id);
-        if (!task || task.status === status) return;
+        const stage = data.stages.find((s) => s.id === stageId);
+        if (!task || !stage || task.stageId === stageId) return;
         // Show the move at once; the reload confirms or reverts it.
-        setData({ ...data, tasks: data.tasks.map((t) => (t.id === id ? { ...t, status } : t)) });
-        const label = statuses.find((s) => s.key === status)!.label;
-        change(`/tasks/${id}`, "PATCH", { status }, `“${task.title}” moved to ${label}`);
+        setData({ ...data, tasks: data.tasks.map((t) => (t.id === id ? { ...t, stageId, kind: stage.kind } : t)) });
+        change(`/tasks/${id}`, "PATCH", { stageId }, `“${task.title}” moved to ${stage.name}`);
+      },
+      approveStage: data.stages.find((s) => s.kind === "done"),
+      sendBackStage:
+        data.stages.find((s) => s.kind === "active" && s.position > (data.stages.find((r) => r.kind === "review")?.position ?? -1)) ??
+        data.stages.find((s) => s.kind === "active"),
+      updateTask(id, { due, ...changes }) {
+        change(`/tasks/${id}`, "PATCH", { ...changes, ...(due === undefined ? {} : { dueDate: dateInDays(due) }) }, "Task saved");
+      },
+      deleteTask(id) {
+        change(`/tasks/${id}`, "DELETE", undefined, "Task deleted");
+      },
+      async addComment(taskId, body) {
+        await change(`/tasks/${taskId}/comments`, "POST", { body });
+      },
+      attachToTask(taskId, files) {
+        withProgress("Uploading…", files.length === 1 ? "File attached" : `${files.length} files attached`, async () => {
+          const uploaded = await Promise.all(files.map(uploadFile));
+          await api(`/tasks/${taskId}/files`, { method: "POST", body: { fileIds: uploaded.map((f) => f.id) } });
+        });
+      },
+      detachFromTask(taskId, fileId) {
+        change(`/tasks/${taskId}/files/${fileId}`, "DELETE", undefined, "Attachment removed");
+      },
+      async saveStages(stages) {
+        try {
+          await api("/team/stages", { method: "PUT", body: { stages } });
+          toast.success("Board stages saved");
+          await refresh();
+          return true;
+        } catch (e) {
+          toast.error(e instanceof Error ? e.message : "The stages could not be saved");
+          return false;
+        }
+      },
+      // Tasks, people and chat all belong to a team, so after switching everything is loaded again.
+      async switchTeam(teamId) {
+        try {
+          await api("/team/switch", { method: "POST", body: { teamId } });
+          setActiveChat("team");
+          await refresh();
+          router.push("/");
+        } catch (e) {
+          toast.error(e instanceof Error ? e.message : "Could not switch team");
+        }
+      },
+      async createTeam(name) {
+        try {
+          await api("/team", { method: "POST", body: { name } });
+          setActiveChat("team");
+          await refresh();
+          toast.success(`${name} created. Invite people to get started.`);
+          router.push("/teams");
+        } catch (e) {
+          toast.error(e instanceof Error ? e.message : "Could not create the team");
+        }
+      },
+      async removeMember(memberId) {
+        try {
+          const r = await api<{ name: string; openTasks: number }>(`/members/${memberId}`, { method: "DELETE" });
+          toast.success(
+            r.openTasks > 0
+              ? `${r.name} was removed. They still have ${r.openTasks} open ${r.openTasks === 1 ? "task" : "tasks"} to reassign on the board.`
+              : `${r.name} was removed from the team`
+          );
+        } catch (e) {
+          toast.error(e instanceof Error ? e.message : "Could not remove them");
+        }
+        await refresh();
       },
       addTask({ due, ...task }, files) {
         const name = data.members.find((m) => m.id === task.assignee)?.name;
@@ -438,7 +548,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         router.replace("/login");
       },
     };
-  }, [data, error, typing, query, activeChat, refresh, router]);
+  }, [data, error, typing, query, taskFocus, activeChat, refresh, router]);
 
   if (!store) {
     return (

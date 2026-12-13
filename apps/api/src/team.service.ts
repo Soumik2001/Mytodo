@@ -3,6 +3,7 @@ import { Db } from './db.js';
 import { normalizePrefs, type NotifyKind } from './notify-prefs.js';
 import { PushService } from './push.service.js';
 import { RealtimeGateway } from './realtime.gateway.js';
+import { DEFAULT_STAGES, type Stage } from './stages.js';
 
 /** Writes that several controllers share: the activity feed and notifications. Each one also tells connected browsers. */
 @Injectable()
@@ -44,9 +45,32 @@ export class TeamService {
   /** Tells the team's managers that a task is waiting for review. */
   async notifyManagers(teamId: number, exceptUserId: number, text: string, href: string) {
     const managers = await this.db.query<{ user_id: number }>(
-      "SELECT user_id FROM team_members WHERE team_id = ? AND role IN ('manager', 'admin') AND user_id <> ?",
+      "SELECT user_id FROM team_members WHERE team_id = ? AND role IN ('manager', 'admin') AND removed_at IS NULL AND user_id <> ?",
       [teamId, exceptUserId],
     );
     await Promise.all(managers.map((m) => this.notify(m.user_id, 'review', text, href)));
+  }
+
+  /** The team's board columns, in order. */
+  stages(teamId: number) {
+    return this.db.query<Stage>('SELECT id, name, color, kind, position FROM team_stages WHERE team_id = ? ORDER BY position, id', [
+      teamId,
+    ]);
+  }
+
+  async createDefaultStages(teamId: number) {
+    await this.db.run('INSERT INTO team_stages (team_id, name, color, kind, position) VALUES ?', [
+      DEFAULT_STAGES.map(([name, color, kind], position) => [teamId, name, color, kind, position]),
+    ]);
+  }
+
+  /** Is this person currently in the team (not removed)? Returns their name, or undefined. */
+  async activeMember(teamId: number, userId: number) {
+    const [member] = await this.db.query<{ name: string; role: 'admin' | 'manager' | 'member' }>(
+      `SELECT u.name, tm.role FROM team_members tm JOIN users u ON u.id = tm.user_id
+        WHERE tm.team_id = ? AND tm.user_id = ? AND tm.removed_at IS NULL`,
+      [teamId, userId],
+    );
+    return member;
   }
 }

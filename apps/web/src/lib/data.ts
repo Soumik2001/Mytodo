@@ -1,24 +1,32 @@
 // Shared types, labels and formatting helpers. The data itself comes from the API (see store.tsx).
 
 export type Priority = "urgent" | "high" | "medium" | "low";
-export type Status =
-  | "assigned"
-  | "progress"
-  | "review"
-  | "revision"
-  | "completed"
-  | "submitted"
-  | "hold";
+// A team's board is a list of stages the team defines itself. The app only needs each stage's
+// kind. Must match apps/api/src/stages.ts.
+export type StageKind = "todo" | "active" | "review" | "done" | "hold";
+export type Stage = { id: number; name: string; color: string; kind: StageKind; position: number };
 
-export const statuses: { key: Status; label: string; dot: string }[] = [
-  { key: "assigned", label: "Work Assigned", dot: "bg-slate-400" },
-  { key: "progress", label: "In Progress", dot: "bg-sky-500" },
-  { key: "review", label: "In Review", dot: "bg-violet-500" },
-  { key: "revision", label: "Revision", dot: "bg-orange-500" },
-  { key: "completed", label: "Completed", dot: "bg-emerald-500" },
-  { key: "submitted", label: "Submitted to Client", dot: "bg-teal-500" },
-  { key: "hold", label: "On Hold", dot: "bg-zinc-500" },
-];
+export const kindLabels: Record<StageKind, string> = {
+  todo: "Not started",
+  active: "Being worked on",
+  review: "Waiting for review",
+  done: "Finished",
+  hold: "On hold",
+};
+
+/** Colour names a stage can have (stored by the API) and the dot colour for each. */
+export const stageColors: Record<string, string> = {
+  slate: "bg-slate-400",
+  sky: "bg-sky-500",
+  violet: "bg-violet-500",
+  orange: "bg-orange-500",
+  emerald: "bg-emerald-500",
+  teal: "bg-teal-500",
+  zinc: "bg-zinc-500",
+  rose: "bg-rose-500",
+  amber: "bg-amber-500",
+};
+export const stageDot = (stage: Pick<Stage, "color">) => stageColors[stage.color] ?? stageColors.slate;
 
 export const priorities: { key: Priority; label: string; bg: string }[] = [
   { key: "urgent", label: "Urgent", bg: "bg-prio-urgent" },
@@ -27,7 +35,8 @@ export const priorities: { key: Priority; label: string; bg: string }[] = [
   { key: "low", label: "Low", bg: "bg-prio-low" },
 ];
 
-export const isOpen = (s: Status) => s !== "completed" && s !== "submitted";
+/** Open means not finished yet. */
+export const isOpen = (kind: StageKind) => kind !== "done";
 
 /** A file stored by the API. Its bytes are served at fileUrl(id). */
 export type FileInfo = { id: number; name: string; mime: string; size: number };
@@ -65,7 +74,10 @@ export type Me = {
   avatar?: string; // photo URL
   notifyPrefs: NotifyPrefs;
   twoFactor: boolean; // two-factor sign-in is on
+  teamId: number;
   teamName: string;
+  /** Every team this person is in. The one they are looking at is teamId. */
+  teams: { id: number; name: string; role: Role }[];
   role: Role;
   /** Admins and managers: see every task, create, assign and review. */
   canManage: boolean;
@@ -82,6 +94,8 @@ export type Member = {
   tint: string; // avatar colour when there is no photo
   avatar?: string; // photo URL
   invited?: boolean;
+  /** No longer in the team. Kept so their old tasks and messages still show a name. */
+  removed?: boolean;
 };
 
 const tints = [
@@ -99,14 +113,39 @@ export const tintFor = (id: number) => tints[id % tints.length];
 export type Task = {
   id: number;
   title: string;
+  description: string;
   client: string;
-  status: Status;
+  stageId: number;
+  /** The kind of the stage the task is in, copied here so pages need not look it up. */
+  kind: StageKind;
   priority: Priority;
   assignee: number; // member id
   due: number; // days from today; negative is overdue
   waiting?: number; // hours it has been in review
-  files: FileInfo[];
+  files: TaskFile[];
+  comments: TaskComment[];
 };
+
+export type TaskFile = FileInfo & { uploaderId: number };
+export type TaskComment = { id: number; userId: number; body: string; when: string };
+
+/** A group of tasks the dashboard can point at on the board. */
+export type TaskFocus = "review" | "overdue" | "due" | "open";
+export const focusLabels: Record<TaskFocus, string> = {
+  review: "waiting for review",
+  overdue: "overdue",
+  due: "due this week",
+  open: "open",
+};
+
+/** One definition of each group, shared by the dashboard counts and the board highlight. */
+export function inFocus(task: Task, focus: TaskFocus) {
+  if (focus === "review") return task.kind === "review";
+  if (focus === "open") return isOpen(task.kind);
+  // Deadlines to chase: open work that is not already in review or on hold.
+  const chase = isOpen(task.kind) && task.kind !== "review" && task.kind !== "hold";
+  return chase && (focus === "overdue" ? task.due < 0 : task.due >= 0 && task.due <= 4);
+}
 
 export type Activity = { id: number; who: string; text: string; when: string };
 export type Notice = { id: number; text: string; when: string; href: string; read: boolean };

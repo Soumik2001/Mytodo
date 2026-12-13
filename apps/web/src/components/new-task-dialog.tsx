@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import { selectClass } from "@/components/bits";
 import { formatSize, priorities, type Priority } from "@/lib/data";
 import { useStore } from "@/lib/store";
@@ -38,6 +39,7 @@ export function NewTaskDialog() {
     addTask(
       {
         title: String(f.get("title")).trim(),
+        description: String(f.get("description")).trim(),
         client: String(f.get("client")),
         assignee: Number(f.get("assignee")),
         priority: f.get("priority") as Priority,
@@ -55,17 +57,26 @@ export function NewTaskDialog() {
         <Plus />
         New task
       </DialogTrigger>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="max-h-[92dvh] overflow-y-auto sm:max-w-md">
         <form onSubmit={submit} className="grid gap-4">
           <DialogHeader>
             <DialogTitle>New task</DialogTitle>
             <DialogDescription>
-              The task starts in Work Assigned and the member is notified.
+              The task starts in the first stage of the board and the member is notified.
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-1.5">
             <Label htmlFor="task-title">Title</Label>
-            <Input id="task-title" name="title" required autoFocus className="h-9" />
+            <Input id="task-title" name="title" required autoFocus maxLength={200} className="h-9" />
+          </div>
+          <div className="grid gap-1.5">
+            <Label htmlFor="task-description">Description</Label>
+            <Textarea
+              id="task-description"
+              name="description"
+              placeholder="What needs doing, and anything the member should know"
+              maxLength={10000}
+            />
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div className="grid gap-1.5">

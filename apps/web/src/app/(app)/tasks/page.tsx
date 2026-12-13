@@ -1,35 +1,37 @@
 "use client";
 
-import { useState } from "react";
-import { Paperclip } from "lucide-react";
-import { Attachment } from "@/components/attachment";
+import { useEffect, useRef, useState } from "react";
+import { MessageSquare, Paperclip, X } from "lucide-react";
 import { MemberAvatar, PageHeader, PriorityBadge, selectClass } from "@/components/bits";
 import { NewTaskDialog } from "@/components/new-task-dialog";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { Label } from "@/components/ui/label";
+import { TaskDialog } from "@/components/task-dialog";
 import { cn } from "@/lib/utils";
 import {
   dueLabel,
+  focusLabels,
+  inFocus,
   isOpen,
   overdueLabel,
   priorities,
-  statuses,
-  type Status,
+  stageDot,
 } from "@/lib/data";
 import { useStore } from "@/lib/store";
 
 export default function TasksPage() {
-  const { tasks, members, everyone, me, query, moveTask } = useStore();
+  const { tasks, stages, members, everyone, me, query, moveTask, taskFocus, setTaskFocus } = useStore();
+  // The group a dashboard tile asked for. It is taken once when the board opens, then stays
+  // highlighted until cleared, so coming back to the board later starts plain.
+  const [focus, setFocus] = useState(taskFocus);
+  const firstFocused = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    setTaskFocus(null);
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    firstFocused.current?.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "center", inline: "center" });
+  }, [setTaskFocus]);
   const [member, setMember] = useState("all");
   const [priority, setPriority] = useState("all");
   const [openId, setOpenId] = useState<number | null>(null);
-  const [dragOver, setDragOver] = useState<Status | null>(null);
+  const [dragOver, setDragOver] = useState<number | null>(null); // id of the stage a card is being dragged over
 
   const q = query.trim().toLowerCase();
   const visible = tasks.filter(
@@ -40,6 +42,7 @@ export default function TasksPage() {
   );
   const memberOf = (id: number) => everyone.find((m) => m.id === id)!;
   const selected = tasks.find((t) => t.id === openId);
+  const focused = focus ? visible.filter((t) => inFocus(t, focus)) : [];
 
   return (
     <>
@@ -47,8 +50,8 @@ export default function TasksPage() {
         title="Tasks"
         description={
           me.canManage
-            ? "Drag a card to another column, or open it to change its status."
-            : "These are the tasks assigned to you. Start one, then submit it for review when it is done."
+            ? "Drag a card to another column, or open it to edit it, comment or add files."
+            : "These are the tasks assigned to you. Open one to see the details, comment, and add your finished work."
         }
       >
         {me.canManage && <NewTaskDialog />}
@@ -85,43 +88,60 @@ export default function TasksPage() {
         <span className="text-muted-foreground">
           {visible.length} of {tasks.length} tasks{q && `, matching “${query.trim()}”`}
         </span>
+        {focus && (
+          <span className="inline-flex h-9 items-center gap-1 rounded-lg bg-primary-soft pr-1 pl-3 font-medium text-primary max-md:h-10">
+            {focused.length} {focusLabels[focus]} highlighted
+            <button
+              type="button"
+              onClick={() => setFocus(null)}
+              aria-label="Clear the highlight"
+              className="flex size-7 items-center justify-center rounded-md hover:bg-primary/10 max-md:size-9"
+            >
+              <X className="size-4" />
+            </button>
+          </span>
+        )}
       </div>
 
       <div className="-mx-4 flex snap-x gap-3 overflow-x-auto px-4 pb-4 md:-mx-8 md:px-8">
-        {statuses.map((s) => {
-          const column = visible.filter((t) => t.status === s.key);
+        {stages.map((s) => {
+          const column = visible.filter((t) => t.stageId === s.id);
           return (
             <section
-              key={s.key}
-              aria-label={s.label}
+              key={s.id}
+              aria-label={s.name}
               onDragOver={(e) => {
                 e.preventDefault();
-                setDragOver(s.key);
+                setDragOver(s.id);
               }}
               onDragLeave={() => setDragOver(null)}
               onDrop={(e) => {
-                moveTask(Number(e.dataTransfer.getData("text/plain")), s.key);
+                moveTask(Number(e.dataTransfer.getData("text/plain")), s.id);
                 setDragOver(null);
               }}
               className={cn(
                 "flex w-72 shrink-0 snap-start flex-col rounded-xl border bg-muted/50 transition-colors",
-                dragOver === s.key && "border-primary bg-primary-soft"
+                dragOver === s.id && "border-primary bg-primary-soft"
               )}
             >
               <h2 className="flex items-center gap-2 px-3 py-2.5 font-semibold">
-                <span aria-hidden className={cn("size-2 rounded-full", s.dot)} />
-                {s.label}
+                <span aria-hidden className={cn("size-2 rounded-full", stageDot(s))} />
+                {s.name}
                 <span className="font-normal text-muted-foreground">{column.length}</span>
               </h2>
               <ul className="flex min-h-24 flex-col gap-2 px-2 pb-2">
                 {column.map((t) => (
                   <li key={t.id}>
                     <button
+                      ref={t.id === focused[0]?.id ? firstFocused : undefined}
                       type="button"
                       draggable
                       onDragStart={(e) => e.dataTransfer.setData("text/plain", String(t.id))}
                       onClick={() => setOpenId(t.id)}
-                      className="w-full rounded-lg border bg-card p-3 text-left shadow-xs transition-shadow hover:shadow-md"
+                      className={cn(
+                        "w-full rounded-lg border bg-card p-3 text-left shadow-xs transition-shadow hover:shadow-md",
+                        focus && inFocus(t, focus) && "border-primary bg-primary-soft ring-1 ring-primary"
+                      )}
                     >
                       <span className="block font-medium">{t.title}</span>
                       <span className="mt-0.5 block text-xs text-muted-foreground">{t.client}</span>
@@ -130,10 +150,10 @@ export default function TasksPage() {
                         <span
                           className={cn(
                             "text-xs text-muted-foreground",
-                            isOpen(t.status) && t.due < 0 && "font-medium text-destructive"
+                            isOpen(t.kind) && t.due < 0 && "font-medium text-destructive"
                           )}
                         >
-                          {isOpen(t.status) && t.due < 0 ? overdueLabel(t.due) : dueLabel(t.due)}
+                          {isOpen(t.kind) && t.due < 0 ? overdueLabel(t.due) : dueLabel(t.due)}
                         </span>
                         {t.files.length > 0 && (
                           <span
@@ -142,6 +162,15 @@ export default function TasksPage() {
                           >
                             <Paperclip className="size-3.5" />
                             {t.files.length}
+                          </span>
+                        )}
+                        {t.comments.length > 0 && (
+                          <span
+                            className="inline-flex items-center gap-0.5 text-xs text-muted-foreground"
+                            title={`${t.comments.length} ${t.comments.length === 1 ? "comment" : "comments"}`}
+                          >
+                            <MessageSquare className="size-3.5" />
+                            {t.comments.length}
                           </span>
                         )}
                         <span className="ml-auto" title={memberOf(t.assignee).name}>
@@ -162,59 +191,7 @@ export default function TasksPage() {
         })}
       </div>
 
-      <Dialog open={!!selected} onOpenChange={(o) => !o && setOpenId(null)}>
-        {selected && (
-          <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-md">
-            <DialogHeader>
-              <DialogTitle className="pr-8 leading-snug">{selected.title}</DialogTitle>
-              <DialogDescription>{selected.client}</DialogDescription>
-            </DialogHeader>
-            <dl className="grid grid-cols-[6rem_1fr] items-center gap-y-3">
-              <dt className="text-muted-foreground">Assignee</dt>
-              <dd className="flex items-center gap-2">
-                <MemberAvatar member={memberOf(selected.assignee)} size="sm" />
-                {memberOf(selected.assignee).name}
-              </dd>
-              <dt className="text-muted-foreground">Priority</dt>
-              <dd>
-                <PriorityBadge priority={selected.priority} />
-              </dd>
-              <dt className="text-muted-foreground">Due</dt>
-              <dd>
-                {dueLabel(selected.due)}
-                {isOpen(selected.status) && selected.due < 0 && `, ${overdueLabel(selected.due)}`}
-              </dd>
-              <dt>
-                <Label htmlFor="task-status" className="text-muted-foreground">
-                  Status
-                </Label>
-              </dt>
-              <dd>
-                <select
-                  id="task-status"
-                  value={selected.status}
-                  onChange={(e) => moveTask(selected.id, e.target.value as Status)}
-                  className={cn(selectClass, "w-full")}
-                >
-                  {statuses.map((s) => (
-                    <option key={s.key} value={s.key}>
-                      {s.label}
-                    </option>
-                  ))}
-                </select>
-              </dd>
-            </dl>
-            {selected.files.length > 0 && (
-              <div className="grid gap-2">
-                <p className="font-medium">Attachments</p>
-                {selected.files.map((file) => (
-                  <Attachment key={file.id} file={file} />
-                ))}
-              </div>
-            )}
-          </DialogContent>
-        )}
-      </Dialog>
+      {selected && <TaskDialog task={selected} onClose={() => setOpenId(null)} />}
     </>
   );
 }

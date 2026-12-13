@@ -55,7 +55,10 @@ export function readSessionCookie(cookieHeader: string | undefined): string | un
   return match?.[1];
 }
 
-// shortcut: a user is treated as belonging to their first team; add a team switcher when someone is in two.
+/**
+ * The signed-in user, in the team their browser is looking at: the one saved on the session
+ * (POST /team/switch), or the first team they joined. Teams they were removed from do not count.
+ */
 export async function findSessionUser(db: Db, token: string): Promise<AuthUser | undefined> {
   const [user] = await db.query<AuthUser>(
     `SELECT u.id, u.name, u.email, u.job_title AS jobTitle, u.phone, COALESCE(u.bio, '') AS bio,
@@ -63,10 +66,10 @@ export async function findSessionUser(db: Db, token: string): Promise<AuthUser |
             t.id AS teamId, t.name AS teamName, tm.role
        FROM sessions s
        JOIN users u ON u.id = s.user_id
-       JOIN team_members tm ON tm.user_id = u.id
+       JOIN team_members tm ON tm.user_id = u.id AND tm.removed_at IS NULL
        JOIN teams t ON t.id = tm.team_id
       WHERE s.token_hash = ? AND s.expires_at > NOW()
-      ORDER BY tm.joined_at
+      ORDER BY (t.id <=> s.team_id) DESC, tm.joined_at, t.id
       LIMIT 1`,
     [hashToken(token)],
   );

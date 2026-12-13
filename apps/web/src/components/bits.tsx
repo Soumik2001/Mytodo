@@ -2,10 +2,8 @@ import { cn } from "@/lib/utils";
 import {
   initials,
   priorities,
-  statuses,
   type Member,
   type Priority,
-  type Status,
 } from "@/lib/data";
 
 export const selectClass =
@@ -73,11 +71,6 @@ function Pill({ dot, children }: { dot: string; children: React.ReactNode }) {
 export function PriorityBadge({ priority }: { priority: Priority }) {
   const p = priorities.find((x) => x.key === priority)!;
   return <Pill dot={p.bg}>{p.label}</Pill>;
-}
-
-export function StatusBadge({ status }: { status: Status }) {
-  const s = statuses.find((x) => x.key === status)!;
-  return <Pill dot={s.dot}>{s.label}</Pill>;
 }
 
 export function PageHeader({

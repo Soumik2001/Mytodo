@@ -36,7 +36,7 @@ export default function ChatPage() {
   const bottom = useRef<HTMLDivElement>(null);
 
   // Anyone in the team can be messaged, managers included, except yourself.
-  const people = everyone.filter((m) => !m.invited && m.id !== me.id);
+  const people = everyone.filter((m) => !m.invited && !m.removed && m.id !== me.id);
   const partner = activeChat === "team" ? null : people.find((m) => m.id === activeChat);
   const thread = messages[activeChat] ?? [];
   const typingHere = typing?.chat === activeChat ? typing : null;
@@ -215,7 +215,7 @@ export default function ChatPage() {
           )}
           {thread.map((msg) => {
             const mine = msg.from === "me";
-            const sender = mine ? null : people.find((m) => m.id === msg.from);
+            const sender = mine ? null : everyone.find((m) => m.id === msg.from);
             return (
               <div key={msg.id} className={cn("flex max-w-[80%] gap-2", mine && "self-end")}>
                 {sender && <MemberAvatar member={sender} size="sm" />}

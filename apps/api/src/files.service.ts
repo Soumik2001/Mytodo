@@ -31,21 +31,22 @@ export class FilesService {
   }
 
   /**
-   * A file the user may see. It must be in their team and reachable through something they can
-   * see: their own upload, someone's profile photo, a team chat message, a 1:1 message they are
-   * part of, or a task they can see (any task for a manager or admin, their own for a member).
+   * A file the user may see: someone's profile photo, their own upload, or a file in the team
+   * they are looking at that is reachable through something they can see there (a team chat
+   * message, a 1:1 message they are part of, or a task: any for a manager or admin, their own for a member).
    */
   async find(id: number, user: AuthUser): Promise<FileRow> {
     const [file] = await this.db.query<FileRow>(
       `SELECT ${COLUMNS} FROM files f
-        WHERE f.id = ? AND f.team_id = ? AND (
-              f.uploader_id = ?
-           OR EXISTS (SELECT 1 FROM users u WHERE u.avatar_file_id = f.id)
-           OR EXISTS (SELECT 1 FROM messages m WHERE m.file_id = f.id
+        WHERE f.id = ? AND (
+              EXISTS (SELECT 1 FROM users u WHERE u.avatar_file_id = f.id)
+           OR f.uploader_id = ?
+           OR f.team_id = ? AND (
+              EXISTS (SELECT 1 FROM messages m WHERE m.file_id = f.id
                        AND (m.recipient_id IS NULL OR m.recipient_id = ? OR m.sender_id = ?))
            OR EXISTS (SELECT 1 FROM task_files tf JOIN tasks t ON t.id = tf.task_id
-                       WHERE tf.file_id = f.id AND (? OR t.assignee_id = ?)))`,
-      [id, user.teamId, user.id, user.id, user.id, canManage(user), user.id],
+                       WHERE tf.file_id = f.id AND (? OR t.assignee_id = ?))))`,
+      [id, user.id, user.teamId, user.id, user.id, canManage(user), user.id],
     );
     if (!file) throw new NotFoundException('File not found');
     return file;
