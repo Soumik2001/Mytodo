@@ -53,14 +53,29 @@ export async function disablePush(): Promise<void> {
   await subscription.unsubscribe();
 }
 
+/** What the service worker needs to show a notification (see public/sw.js). */
+export type SystemNotice = {
+  title: string;
+  body: string;
+  url: string;
+  /** Present for a chat message: enables Reply and Mark as read. */
+  message?: { id: number; teamId: number; chat: "team" | number };
+};
+
 /**
- * For when the app is open in a tab the user is not looking at: show a system notification
- * through the service worker. Returns false if that is not possible, so the caller can toast.
+ * For when the app is open in a tab the user is not looking at: asks the service worker to show
+ * a system notification, the same one a push would show. Returns false if that is not possible
+ * (tab in front, notifications off, or no service worker yet), so the caller can show a toast.
  */
-export async function notifyInBackground(title: string, body: string, url: string): Promise<boolean> {
+export async function notifyInBackground(notice: SystemNotice): Promise<boolean> {
   if (!supported() || !document.hidden || Notification.permission !== "granted") return false;
-  const reg = await navigator.serviceWorker.getRegistration("/");
-  if (!reg) return false;
-  await reg.showNotification(title, { body, icon: "/icon-192.png", data: { url } });
+  // Registers the service worker if this browser has none yet, and waits until it is running.
+  const worker = await navigator.serviceWorker
+    .register("/sw.js")
+    .then(() => navigator.serviceWorker.ready)
+    .then((reg) => reg.active)
+    .catch(() => null);
+  if (!worker) return false;
+  worker.postMessage({ type: "notify", data: notice });
   return true;
 }

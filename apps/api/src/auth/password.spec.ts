@@ -12,3 +12,12 @@ describe('password hashing', () => {
     expect(await verifyPassword('', undefined)).toBe(false);
   });
 });
+
+describe('defaultPassword', () => {
+  it('is the first name with a capital letter, then the year', async () => {
+    const { defaultPassword } = await import('./password.js');
+    expect(defaultPassword('Arif Dhali', 2026)).toBe('Arif2026');
+    expect(defaultPassword('  soumik  mondal ', 2026)).toBe('Soumik2026');
+    expect(defaultPassword('PRIYA', 2027)).toBe('Priya2027');
+  });
+});

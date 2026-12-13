@@ -74,6 +74,8 @@ export type Me = {
   avatar?: string; // photo URL
   notifyPrefs: NotifyPrefs;
   twoFactor: boolean; // two-factor sign-in is on
+  /** Still on the default password from an invite. */
+  mustChangePassword: boolean;
   teamId: number;
   teamName: string;
   /** Every team this person is in. The one they are looking at is teamId. */

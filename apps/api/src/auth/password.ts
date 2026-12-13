@@ -9,6 +9,16 @@ export async function hashPassword(password: string): Promise<string> {
   return `${salt.toString('hex')}:${(await scryptAsync(password, salt, 64)).toString('hex')}`;
 }
 
+/**
+ * The starting password for someone a manager adds: their first name with a capital letter,
+ * then the current year, for example "Arif2026". It is easy to guess on purpose (the manager can
+ * tell them without looking it up), which is why the account must change it at first sign-in.
+ */
+export function defaultPassword(name: string, year = new Date().getFullYear()) {
+  const first = name.trim().split(/\s+/)[0] ?? '';
+  return first.charAt(0).toUpperCase() + first.slice(1).toLowerCase() + year;
+}
+
 const dummy = `${'00'.repeat(16)}:${'00'.repeat(64)}`;
 
 /** Does the same work when the user does not exist, so timing does not reveal which emails are registered. */

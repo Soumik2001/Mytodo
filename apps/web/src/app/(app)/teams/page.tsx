@@ -36,6 +36,8 @@ export default function TeamsPage() {
   const [removing, setRemoving] = useState<{ id: number; name: string; invited?: boolean } | null>(null);
   const [dialog, setDialog] = useState<"invite" | "rename" | "stages" | null>(null);
   const [link, setLink] = useState<{ name: string; url: string } | null>(null);
+  // Shown once, right after adding someone: what they need to sign in.
+  const [welcome, setWelcome] = useState<{ name: string; email: string; password: string } | null>(null);
   // Only an admin may give or take away the admin role; a manager handles manager and member.
   const mayGrant = (role: Role) => me.role === "admin" || (me.role === "manager" && role !== "admin");
 
@@ -48,16 +50,15 @@ export default function TeamsPage() {
     }
   }
 
-  function invite(e: React.FormEvent<HTMLFormElement>) {
+  async function invite(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const f = new FormData(e.currentTarget);
-    inviteMember(
-      String(f.get("name")).trim(),
-      String(f.get("email")).trim(),
-      String(f.get("jobTitle")).trim(),
-      f.get("role") as Role
-    );
+    const name = String(f.get("name")).trim();
+    const email = String(f.get("email")).trim().toLowerCase();
     setDialog(null);
+    const added = await inviteMember(name, email, String(f.get("jobTitle")).trim(), f.get("role") as Role);
+    // The app sends no email, so the manager passes the sign-in details on.
+    if (added?.defaultPassword) setWelcome({ name, email, password: added.defaultPassword });
   }
 
   function rename(e: React.FormEvent<HTMLFormElement>) {
@@ -157,8 +158,8 @@ export default function TeamsPage() {
                       variant="ghost"
                       size="icon"
                       className="size-9 max-md:size-10"
-                      title={m.invited ? "Create a first sign-in link" : "Create a password reset link"}
-                      aria-label={`${m.invited ? "Create a first sign-in link" : "Create a password reset link"} for ${m.name}`}
+                      title="Create a password reset link"
+                      aria-label={`Create a password reset link for ${m.name}`}
                       onClick={() => createLink(m.id)}
                     >
                       <KeyRound />
@@ -244,8 +245,9 @@ export default function TeamsPage() {
             <DialogHeader>
               <DialogTitle>Invite a member</DialogTitle>
               <DialogDescription>
-                After adding them, use the key icon on their row to get a first sign-in link to send them.
-                Someone who already has an account in another team is added straight away and keeps their own sign-in.
+                They can sign in straight away with this email and a starting password: their first name and
+                the year, like Arif2026. They choose their own password the first time they sign in. Someone
+                who already has an account in another team keeps their own sign-in.
               </DialogDescription>
             </DialogHeader>
             <div className="grid gap-1.5">
@@ -289,14 +291,54 @@ export default function TeamsPage() {
         </DialogContent>
       </Dialog>
 
+      <Dialog open={!!welcome} onOpenChange={(o) => !o && setWelcome(null)}>
+        {welcome && (
+          <DialogContent className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>{welcome.name} can sign in now</DialogTitle>
+              <DialogDescription>
+                Mytodo does not send email, so pass these on yourself. They will be asked to choose their own
+                password the first time they sign in.
+              </DialogDescription>
+            </DialogHeader>
+            <dl className="grid grid-cols-[7rem_1fr] gap-y-2 rounded-lg bg-muted p-3">
+              <dt className="text-muted-foreground">Sign-in page</dt>
+              <dd className="font-mono break-all select-all">{location.origin}/login</dd>
+              <dt className="text-muted-foreground">Email</dt>
+              <dd className="font-mono break-all select-all">{welcome.email}</dd>
+              <dt className="text-muted-foreground">Password</dt>
+              <dd className="font-mono select-all">{welcome.password}</dd>
+            </dl>
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setWelcome(null)}>
+                Close
+              </Button>
+              <Button
+                onClick={() =>
+                  navigator.clipboard
+                    .writeText(`Sign in to Mytodo: ${location.origin}/login\nEmail: ${welcome.email}\nPassword: ${welcome.password}\nYou will be asked to choose your own password.`)
+                    .then(
+                      () => toast.success("Sign-in details copied"),
+                      () => toast.error("Could not copy. Select the details and copy them by hand.")
+                    )
+                }
+              >
+                Copy details
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        )}
+      </Dialog>
+
       <Dialog open={!!link} onOpenChange={(o) => !o && setLink(null)}>
         {link && (
           <DialogContent className="sm:max-w-md">
             <DialogHeader>
               <DialogTitle>Link for {link.name}</DialogTitle>
               <DialogDescription>
-                Send this link to {link.name}. It lets them choose a new password, works once, and expires in 24
-                hours. Using it also turns their two-factor sign-in off.
+                Mytodo does not send email, so copy this link and send it to {link.name} yourself. It lets them
+                choose a password and sign in. It works once and expires in 24 hours; the key icon on their
+                row makes a new one. Using it also turns their two-factor sign-in off.
               </DialogDescription>
             </DialogHeader>
             <Input

@@ -82,7 +82,7 @@ export function NewTaskDialog() {
             <div className="grid gap-1.5">
               <Label htmlFor="task-assignee">Assign to</Label>
               <select id="task-assignee" name="assignee" className={selectClass}>
-                {members.filter((m) => !m.invited).map((m) => (
+                {members.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.name}
                   </option>

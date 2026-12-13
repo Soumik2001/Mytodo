@@ -17,6 +17,7 @@ import { CurrentUser, hashToken, requireManager, ROLES, type AuthUser, type Role
 import { Db } from './db.js';
 import { RealtimeGateway } from './realtime.gateway.js';
 import { TeamService } from './team.service.js';
+import { defaultPassword, hashPassword } from './auth/password.js';
 import { int, oneOf, text } from './validate.js';
 
 /** A manager may hand out the manager and member roles. Only an admin may make or unmake an admin. */
@@ -43,7 +44,7 @@ export class MembersController {
   async list(@CurrentUser() user: AuthUser) {
     const members = await this.db.query<{ id: number }>(
       `SELECT u.id, u.name, u.email, u.job_title AS jobTitle, tm.role,
-              u.last_seen_at AS lastSeenAt, u.password_hash IS NULL AS invited,
+              u.last_seen_at AS lastSeenAt, u.last_seen_at IS NULL AS invited, -- has never signed in
               u.avatar_file_id AS avatarFileId, tm.removed_at IS NOT NULL AS removed
          FROM team_members tm JOIN users u ON u.id = tm.user_id
         WHERE tm.team_id = ?
@@ -55,9 +56,10 @@ export class MembersController {
   }
 
   /**
-   * Adds someone to the team. A new person is created without a password; the manager gives them
-   * a first sign-in link (reset-link below). Someone who already has an account, for example in
-   * another team, is simply added to this one and keeps their own sign-in.
+   * Adds someone to the team. A new person can sign in at once with the email given here and a
+   * default password (first name plus the year, see defaultPassword), which is returned so the
+   * manager can pass it on; they must choose their own at first sign-in. Someone who already has
+   * an account, for example in another team, is simply added and keeps their own sign-in.
    */
   @Post('invite')
   async invite(@CurrentUser() user: AuthUser, @Body() body: Record<string, unknown>) {
@@ -69,7 +71,10 @@ export class MembersController {
     requireMayGrant(user, role);
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new BadRequestException("That email does not look right");
 
-    const [existing] = await this.db.query<{ id: number; name: string }>('SELECT id, name FROM users WHERE email = ?', [email]);
+    const [existing] = await this.db.query<{ id: number; name: string; hasPassword: number }>(
+      'SELECT id, name, password_hash IS NOT NULL AS hasPassword FROM users WHERE email = ?',
+      [email],
+    );
     if (existing) {
       if (await this.team.activeMember(user.teamId, existing.id)) throw new ConflictException('That person is already in this team');
       // Also brings back someone who was removed earlier.
@@ -80,21 +85,32 @@ export class MembersController {
       );
       await this.team.logActivity(user.teamId, user.id, `added ${existing.name} to the team`);
       await this.team.notify(existing.id, 'tasks', `${user.name} added you to ${user.teamName}`, '/');
+      // Someone invited before default passwords existed, who never set one, gets one now.
+      if (!existing.hasPassword) {
+        const starting = defaultPassword(existing.name);
+        await this.db.run('UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?', [
+          await hashPassword(starting),
+          existing.id,
+        ]);
+        return { id: existing.id, defaultPassword: starting };
+      }
       return { id: existing.id, existing: true };
     }
 
-    const created = await this.db.run('INSERT INTO users (name, email, job_title) VALUES (?, ?, ?)', [
-      name,
-      email,
-      jobTitle,
-    ]);
+    const starting = defaultPassword(name);
+    const created = await this.db.run(
+      // chat_read_floor: messages sent before they joined do not count as unread for them.
+      `INSERT INTO users (name, email, job_title, password_hash, must_change_password, chat_read_floor)
+       SELECT ?, ?, ?, ?, 1, COALESCE(MAX(id), 0) FROM messages`,
+      [name, email, jobTitle, await hashPassword(starting)],
+    );
     await this.db.run('INSERT INTO team_members (team_id, user_id, role) VALUES (?, ?, ?)', [
       user.teamId,
       created.insertId,
       role,
     ]);
     await this.team.logActivity(user.teamId, user.id, `invited ${name} to the team`);
-    return { id: created.insertId };
+    return { id: created.insertId, defaultPassword: starting };
   }
 
   /**

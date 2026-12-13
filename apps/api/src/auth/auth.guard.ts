@@ -26,6 +26,8 @@ export type AuthUser = {
   avatarFileId: number | null;
   notifyPrefs: NotifyPrefs;
   twoFactor: boolean;
+  /** Still on the default password from an invite; only the /auth routes work until it is changed. */
+  mustChangePassword: boolean;
   teamId: number;
   teamName: string;
   role: Role;
@@ -63,6 +65,7 @@ export async function findSessionUser(db: Db, token: string): Promise<AuthUser |
   const [user] = await db.query<AuthUser>(
     `SELECT u.id, u.name, u.email, u.job_title AS jobTitle, u.phone, COALESCE(u.bio, '') AS bio,
             u.avatar_file_id AS avatarFileId, u.notify_prefs AS notifyPrefs, u.totp_secret IS NOT NULL AS twoFactor,
+            u.must_change_password AS mustChangePassword,
             t.id AS teamId, t.name AS teamName, tm.role
        FROM sessions s
        JOIN users u ON u.id = s.user_id
@@ -76,6 +79,7 @@ export async function findSessionUser(db: Db, token: string): Promise<AuthUser |
   if (user) {
     user.notifyPrefs = normalizePrefs(user.notifyPrefs);
     user.twoFactor = !!user.twoFactor; // MySQL gives 0 or 1
+    user.mustChangePassword = !!user.mustChangePassword;
   }
   return user;
 }
@@ -100,6 +104,10 @@ export class AuthGuard implements CanActivate {
 
     await this.db.run('UPDATE users SET last_seen_at = NOW() WHERE id = ?', [user.id]);
     req.user = user;
+    // Someone still on a default password can reach only the account routes, to set their own.
+    if (user.mustChangePassword && !req.path.startsWith('/auth/')) {
+      throw new ForbiddenException('Choose your own password first');
+    }
     return true;
   }
 }

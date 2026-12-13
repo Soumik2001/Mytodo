@@ -68,6 +68,8 @@ await addColumnIfMissing('users', 'totp_pending', 'VARCHAR(64) NULL');
 await addColumnIfMissing('users', 'totp_last_step', 'BIGINT NULL');
 await addColumnIfMissing('users', 'recovery_codes', 'JSON NULL');
 await addColumnIfMissing('tasks', 'description', 'TEXT NULL');
+// Set for someone still on the default password a manager's invite gave them: they must choose their own first.
+await addColumnIfMissing('users', 'must_change_password', 'TINYINT(1) NOT NULL DEFAULT 0');
 await addColumnIfMissing('sessions', 'team_id', 'INT UNSIGNED NULL');
 await addColumnIfMissing('team_members', 'removed_at', 'DATETIME NULL');
 

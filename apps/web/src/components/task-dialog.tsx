@@ -77,13 +77,11 @@ export function TaskDialog({ task, onClose }: { task: Task; onClose: () => void 
                   {assignee && !members.some((m) => m.id === assignee.id) && (
                     <option value={assignee.id}>{assignee.name}</option>
                   )}
-                  {members
-                    .filter((m) => !m.invited)
-                    .map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name}
-                      </option>
-                    ))}
+                  {members.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}
+                    </option>
+                  ))}
                 </select>
               </div>
               <div className="grid gap-1.5">

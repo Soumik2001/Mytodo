@@ -7,6 +7,7 @@ import { Db } from './db.js';
 import { FeedController } from './feed.controller.js';
 import { FilesController } from './files.controller.js';
 import { FilesService } from './files.service.js';
+import { GifsController } from './gifs.controller.js';
 import { MembersController } from './members.controller.js';
 import { PushController } from './push.controller.js';
 import { PushService } from './push.service.js';
@@ -16,7 +17,7 @@ import { TeamController } from './team.controller.js';
 import { TeamService } from './team.service.js';
 
 @Module({
-  controllers: [AuthController, SecurityController, TasksController, MembersController, FeedController, FilesController, PushController, TeamController],
+  controllers: [AuthController, SecurityController, TasksController, MembersController, FeedController, FilesController, GifsController, PushController, TeamController],
   providers: [
     Db,
     FilesService,

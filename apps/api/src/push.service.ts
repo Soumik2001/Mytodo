@@ -3,7 +3,17 @@ import { createHash } from 'node:crypto';
 import { sendNotification, WebPushError } from 'web-push';
 import { Db } from './db.js';
 
-export type PushMessage = { title: string; body: string; url: string };
+export type PushMessage = {
+  title: string;
+  body: string;
+  url: string;
+  /**
+   * Set for a chat message, so the notification can offer Reply and Mark as read and so several
+   * messages in one conversation show as one notification. `chat` is the conversation as the
+   * receiver sees it: "team", or the sender's id for a 1:1 chat.
+   */
+  message?: { id: number; teamId: number; chat: 'team' | number };
+};
 
 // The server sends a request to whatever endpoint a browser registers, so only the real
 // push services are accepted. Anything else could be used to make the server call other hosts.

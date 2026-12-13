@@ -1,14 +1,25 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, File as FileIcon, Paperclip, Send, Upload, Users, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ArrowLeft,
+  File as FileIcon,
+  Paperclip,
+  Send,
+  Smile,
+  Upload,
+  Users,
+  X,
+} from "lucide-react";
 import { toast } from "sonner";
 import { Attachment } from "@/components/attachment";
 import { MemberAvatar, Panel } from "@/components/bits";
+import { ChatPicker, type PickerMode } from "@/components/chat-pickers";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { formatSize, type ChatKey } from "@/lib/data";
+import { isOnlyEmoji } from "@/lib/emoji";
 import { useStore } from "@/lib/store";
 
 function TypingDots() {
@@ -22,35 +33,67 @@ function TypingDots() {
 }
 
 export default function ChatPage() {
-  const { everyone, messages, me, activeChat, setActiveChat, sendMessage, typing, sendTyping, unread, markChatRead } =
-    useStore();
+  const {
+    everyone,
+    messages,
+    me,
+    activeChat,
+    setActiveChat,
+    sendMessage,
+    sendGif,
+    typing,
+    sendTyping,
+    unread,
+    markChatRead,
+  } = useStore();
+  const [picker, setPicker] = useState<PickerMode | null>(null); // the emoji and GIF popup above the message box
+  const closePicker = useCallback(() => setPicker(null), []);
+  const messageInput = useRef<HTMLInputElement>(null);
   const [threadOpen, setThreadOpen] = useState(false); // mobile shows one pane at a time
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [dropping, setDropping] = useState(false); // a file is being dragged over the conversation
   // File chosen but not sent yet, with a local preview address when it is a picture.
-  const [pendingFile, setPendingFile] = useState<{ file: File; preview: string | null } | null>(null);
+  const [pendingFile, setPendingFile] = useState<{
+    file: File;
+    preview: string | null;
+  } | null>(null);
   const pending = pendingFile?.file ?? null;
   const pendingPreview = pendingFile?.preview ?? null;
   const fileInput = useRef<HTMLInputElement>(null);
   const bottom = useRef<HTMLDivElement>(null);
 
   // Anyone in the team can be messaged, managers included, except yourself.
-  const people = everyone.filter((m) => !m.invited && !m.removed && m.id !== me.id);
-  const partner = activeChat === "team" ? null : people.find((m) => m.id === activeChat);
+  const people = everyone.filter(
+    (m) => !m.invited && !m.removed && m.id !== me.id,
+  );
+  const partner =
+    activeChat === "team" ? null : people.find((m) => m.id === activeChat);
   const thread = messages[activeChat] ?? [];
   const typingHere = typing?.chat === activeChat ? typing : null;
 
   function setPending(file: File | null) {
     if (pendingFile?.preview) URL.revokeObjectURL(pendingFile.preview);
-    setPendingFile(file ? { file, preview: file.type.startsWith("image/") ? URL.createObjectURL(file) : null } : null);
+    setPendingFile(
+      file
+        ? {
+            file,
+            preview: file.type.startsWith("image/")
+              ? URL.createObjectURL(file)
+              : null,
+          }
+        : null,
+    );
   }
 
   // One file per message, whether it was picked, dropped or pasted.
   function attach(files: FileList | null | undefined) {
     if (!files?.length) return;
     setPending(files[0]);
-    if (files.length > 1) toast.info("Only the first file was attached. Send the others one at a time.");
+    if (files.length > 1)
+      toast.info(
+        "Only the first file was attached. Send the others one at a time.",
+      );
   }
 
   useEffect(() => {
@@ -62,16 +105,32 @@ export default function ChatPage() {
   const unreadHere = unread[activeChat] ?? 0;
   useEffect(() => {
     const markIfLooking = () => {
-      const paneShown = threadOpen || window.matchMedia("(min-width: 768px)").matches;
-      if (unreadHere > 0 && paneShown && !document.hidden) markChatRead(activeChat);
+      const paneShown =
+        threadOpen || window.matchMedia("(min-width: 768px)").matches;
+      if (unreadHere > 0 && paneShown && !document.hidden)
+        markChatRead(activeChat);
     };
     markIfLooking();
     document.addEventListener("visibilitychange", markIfLooking);
-    return () => document.removeEventListener("visibilitychange", markIfLooking);
+    return () =>
+      document.removeEventListener("visibilitychange", markIfLooking);
   }, [unreadHere, activeChat, threadOpen, markChatRead]);
+
+  // Puts an emoji where the cursor is, and keeps the cursor after it so several can be added in a row.
+  function insertEmoji(emoji: string) {
+    const el = messageInput.current;
+    const at = el?.selectionStart ?? draft.length;
+    const end = el?.selectionEnd ?? at;
+    setDraft(draft.slice(0, at) + emoji + draft.slice(end));
+    requestAnimationFrame(() => {
+      el?.focus();
+      el?.setSelectionRange(at + emoji.length, at + emoji.length);
+    });
+  }
 
   async function send(e: React.FormEvent) {
     e.preventDefault();
+    setPicker(null);
     if ((!draft.trim() && !pending) || sending) return;
     setSending(true);
     await sendMessage(activeChat, draft.trim(), pending ?? undefined);
@@ -86,11 +145,17 @@ export default function ChatPage() {
     if (!last) return "No messages yet";
     return last.text || `File: ${last.file?.name ?? last.lostFileName}`;
   };
-  const hasFiles = (e: React.DragEvent) => e.dataTransfer.types.includes("Files");
+  const hasFiles = (e: React.DragEvent) =>
+    e.dataTransfer.types.includes("Files");
 
   return (
     <Panel className="grid h-[calc(100dvh-11.5rem)] grid-cols-[minmax(0,1fr)] overflow-hidden md:h-[calc(100dvh-7.5rem)] md:grid-cols-[18rem_minmax(0,1fr)]">
-      <div className={cn("flex min-h-0 flex-col md:border-r", threadOpen && "max-md:hidden")}>
+      <div
+        className={cn(
+          "flex min-h-0 flex-col md:border-r",
+          threadOpen && "max-md:hidden",
+        )}
+      >
         <h1 className="border-b px-4 py-3 text-base font-semibold">Chat</h1>
         <ul className="min-h-0 flex-1 overflow-y-auto p-2">
           {(["team", ...people.map((m) => m.id)] as ChatKey[]).map((key) => {
@@ -107,7 +172,8 @@ export default function ChatPage() {
                   }}
                   className={cn(
                     "flex w-full items-center gap-3 rounded-lg p-2 text-left transition-colors hover:bg-muted",
-                    activeChat === key && "bg-primary-soft hover:bg-primary-soft"
+                    activeChat === key &&
+                      "bg-primary-soft hover:bg-primary-soft",
                   )}
                 >
                   {m ? (
@@ -119,11 +185,19 @@ export default function ChatPage() {
                   )}
                   <span className="min-w-0 flex-1">
                     <span className="flex items-baseline justify-between gap-2">
-                      <span className={cn("truncate font-medium", count > 0 && "font-semibold")}>
+                      <span
+                        className={cn(
+                          "truncate font-medium",
+                          count > 0 && "font-semibold",
+                        )}
+                      >
                         {m ? m.name : me.teamName}
                       </span>
                       <span
-                        className={cn("shrink-0 text-xs text-muted-foreground", count > 0 && "font-medium text-primary")}
+                        className={cn(
+                          "shrink-0 text-xs text-muted-foreground",
+                          count > 0 && "font-medium text-primary",
+                        )}
                       >
                         {lastOf(key)?.time}
                       </span>
@@ -133,10 +207,14 @@ export default function ChatPage() {
                         className={cn(
                           "truncate text-xs text-muted-foreground",
                           count > 0 && "font-medium text-foreground",
-                          someoneTyping && "font-medium text-primary"
+                          someoneTyping && "font-medium text-primary",
                         )}
                       >
-                        {someoneTyping ? (m ? "typing…" : `${typing.name.split(" ")[0]} is typing…`) : preview(key)}
+                        {someoneTyping
+                          ? m
+                            ? "typing…"
+                            : `${typing.name.split(" ")[0]} is typing…`
+                          : preview(key)}
                       </span>
                       {count > 0 && (
                         <span
@@ -156,7 +234,10 @@ export default function ChatPage() {
       </div>
 
       <div
-        className={cn("relative flex min-h-0 flex-col", !threadOpen && "max-md:hidden")}
+        className={cn(
+          "relative flex min-h-0 flex-col",
+          !threadOpen && "max-md:hidden",
+        )}
         onDragEnter={(e) => hasFiles(e) && setDropping(true)}
         onDragOver={(e) => {
           if (!hasFiles(e)) return;
@@ -164,7 +245,8 @@ export default function ChatPage() {
           e.dataTransfer.dropEffect = "copy";
         }}
         onDragLeave={(e) => {
-          if (!e.currentTarget.contains(e.relatedTarget as Node)) setDropping(false);
+          if (!e.currentTarget.contains(e.relatedTarget as Node))
+            setDropping(false);
         }}
         onDrop={(e) => {
           e.preventDefault();
@@ -190,11 +272,16 @@ export default function ChatPage() {
             <ArrowLeft />
           </Button>
           <div className="min-w-0">
-            <p className="truncate font-semibold">{partner ? partner.name : me.teamName}</p>
+            <p className="truncate font-semibold">
+              {partner ? partner.name : me.teamName}
+            </p>
             {/* Like a messaging app: the status line turns into "typing…" while they type. */}
             <p
               role="status"
-              className={cn("truncate text-xs text-muted-foreground", typingHere && "font-medium text-primary")}
+              className={cn(
+                "truncate text-xs text-muted-foreground",
+                typingHere && "font-medium text-primary",
+              )}
             >
               {typingHere
                 ? partner
@@ -210,25 +297,35 @@ export default function ChatPage() {
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4">
           {thread.length === 0 && !typingHere && (
             <p className="m-auto text-muted-foreground">
-              No messages yet. Say hello to {partner?.name.split(" ")[0] ?? "the team"}.
+              No messages yet. Say hello to{" "}
+              {partner?.name.split(" ")[0] ?? "the team"}.
             </p>
           )}
           {thread.map((msg) => {
             const mine = msg.from === "me";
-            const sender = mine ? null : everyone.find((m) => m.id === msg.from);
+            const sender = mine
+              ? null
+              : everyone.find((m) => m.id === msg.from);
             return (
-              <div key={msg.id} className={cn("flex max-w-[80%] gap-2", mine && "self-end")}>
+              <div
+                key={msg.id}
+                className={cn("flex max-w-[80%] gap-2", mine && "self-end")}
+              >
                 {sender && <MemberAvatar member={sender} size="sm" />}
                 <div className="min-w-0">
                   {sender && activeChat === "team" && (
-                    <p className="mb-0.5 text-xs text-muted-foreground">{sender.name}</p>
+                    <p className="mb-0.5 text-xs text-muted-foreground">
+                      {sender.name}
+                    </p>
                   )}
                   <div
                     className={cn(
                       "rounded-2xl",
                       // A file sits close to the bubble's edge, like a photo in a messaging app.
                       msg.file ? "p-1" : "px-3 py-2",
-                      mine ? "rounded-br-sm bg-primary text-primary-foreground" : "rounded-bl-sm bg-muted"
+                      mine
+                        ? "rounded-br-sm bg-primary text-primary-foreground"
+                        : "rounded-bl-sm bg-muted",
                     )}
                   >
                     {msg.file && <Attachment file={msg.file} />}
@@ -238,9 +335,29 @@ export default function ChatPage() {
                         {msg.lostFileName} (file not stored)
                       </p>
                     )}
-                    {msg.text && <p className={cn("break-words", msg.file && "px-2 pt-1.5 pb-1")}>{msg.text}</p>}
+                    {msg.text && (
+                      <p
+                        className={cn(
+                          "break-words",
+                          msg.file && "px-2 pt-1.5 pb-1",
+                          // A message that is only emoji is shown large, as messaging apps do.
+                          !msg.file &&
+                            isOnlyEmoji(msg.text) &&
+                            "text-3xl leading-tight",
+                        )}
+                      >
+                        {msg.text}
+                      </p>
+                    )}
                   </div>
-                  <p className={cn("mt-0.5 text-xs text-muted-foreground", mine && "text-right")}>{msg.time}</p>
+                  <p
+                    className={cn(
+                      "mt-0.5 text-xs text-muted-foreground",
+                      mine && "text-right",
+                    )}
+                  >
+                    {msg.time}
+                  </p>
                 </div>
               </div>
             );
@@ -249,7 +366,9 @@ export default function ChatPage() {
             <div className="flex gap-2">
               {(() => {
                 const typist = people.find((m) => m.name === typingHere.name);
-                return typist ? <MemberAvatar member={typist} size="sm" /> : null;
+                return typist ? (
+                  <MemberAvatar member={typist} size="sm" />
+                ) : null;
               })()}
               <div className="rounded-2xl rounded-bl-sm bg-muted px-3.5 py-3 text-muted-foreground">
                 <TypingDots />
@@ -263,7 +382,11 @@ export default function ChatPage() {
           <div className="flex items-center gap-3 border-t bg-muted/50 px-4 py-2">
             {pendingPreview ? (
               // eslint-disable-next-line @next/next/no-img-element
-              <img src={pendingPreview} alt="" className="size-12 rounded-md object-cover" />
+              <img
+                src={pendingPreview}
+                alt=""
+                className="size-12 rounded-md object-cover"
+              />
             ) : (
               <span className="flex size-12 items-center justify-center rounded-md bg-muted text-muted-foreground">
                 <FileIcon className="size-5" />
@@ -272,7 +395,8 @@ export default function ChatPage() {
             <div className="min-w-0 flex-1">
               <p className="truncate font-medium">{pending.name}</p>
               <p className="text-xs text-muted-foreground">
-                {formatSize(pending.size)}, ready to send. Add a caption if you like.
+                {formatSize(pending.size)}, ready to send. Add a caption if you
+                like.
               </p>
             </div>
             <Button
@@ -288,54 +412,84 @@ export default function ChatPage() {
           </div>
         )}
 
-        <form onSubmit={send} className="flex items-center gap-2 border-t p-3">
-          <input
-            ref={fileInput}
-            type="file"
-            className="hidden"
-            onChange={(e) => {
-              attach(e.target.files);
-              e.target.value = "";
-            }}
-          />
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="size-10"
-            aria-label="Attach a file"
-            title="Attach a file. You can also drag one in, or paste a picture."
-            onClick={() => fileInput.current?.click()}
+        <div className="relative">
+          {picker && (
+            <ChatPicker
+              mode={picker}
+              onMode={setPicker}
+              onEmoji={insertEmoji}
+              onGif={(gif) => {
+                setPicker(null);
+                sendGif(activeChat, gif.id);
+              }}
+              onClose={closePicker}
+            />
+          )}
+          <form
+            onSubmit={send}
+            className="flex items-center gap-1 border-t p-3 sm:gap-2"
           >
-            <Paperclip />
-          </Button>
-          <Input
-            value={draft}
-            onChange={(e) => {
-              setDraft(e.target.value);
-              sendTyping(activeChat);
-            }}
-            onPaste={(e) => {
-              // A copied screenshot or file is attached; pasted text goes into the box as usual.
-              if (e.clipboardData.files.length > 0) {
-                e.preventDefault();
-                attach(e.clipboardData.files);
-              }
-            }}
-            aria-label="Message"
-            placeholder={pending ? "Add a caption" : "Write a message"}
-            className="h-10"
-          />
-          <Button
-            type="submit"
-            size="icon"
-            className="size-10"
-            aria-label="Send"
-            disabled={(!draft.trim() && !pending) || sending}
-          >
-            <Send />
-          </Button>
-        </form>
+            <input
+              ref={fileInput}
+              type="file"
+              className="hidden"
+              onChange={(e) => {
+                attach(e.target.files);
+                e.target.value = "";
+              }}
+            />
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="size-10"
+              aria-label="Attach a file"
+              title="Attach a file. You can also drag one in, or paste a picture."
+              onClick={() => fileInput.current?.click()}
+            >
+              <Paperclip />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className={cn("size-10", picker && "bg-muted")}
+              aria-label="Emoji and GIFs"
+              aria-expanded={!!picker}
+              data-picker-toggle
+              onClick={() => setPicker(picker ? null : "emoji")}
+            >
+              <Smile />
+            </Button>
+            <Input
+              ref={messageInput}
+              value={draft}
+              onChange={(e) => {
+                setDraft(e.target.value);
+                sendTyping(activeChat);
+              }}
+              onPaste={(e) => {
+                // A copied screenshot or file is attached; pasted text goes into the box as usual.
+                if (e.clipboardData.files.length > 0) {
+                  e.preventDefault();
+                  attach(e.clipboardData.files);
+                }
+              }}
+              aria-label="Message"
+              placeholder={pending ? "Add a caption" : "Write a message"}
+              className="h-10"
+            />
+            <Button
+              type="submit"
+              size="icon"
+              className="size-10"
+              aria-label="Send"
+              disabled={(!draft.trim() && !pending) || sending}
+            >
+              <Send />
+            </Button>
+          </form>
+        </div>
       </div>
     </Panel>
   );

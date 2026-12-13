@@ -5,7 +5,7 @@ import { Db } from '../db.js';
 import { RealtimeGateway } from '../realtime.gateway.js';
 import { text } from '../validate.js';
 import { CurrentUser, hashToken, Public, readSessionCookie, type AuthUser } from './auth.guard.js';
-import { hashPassword, verifyPassword } from './password.js';
+import { defaultPassword, hashPassword, verifyPassword } from './password.js';
 import { newSecret, otpauthUrl, verifyCode } from './totp.js';
 
 export const hashRecoveryCode = (code: string) =>
@@ -48,8 +48,32 @@ export class SecurityController {
     const next = text(body.newPassword, 'New password', 200);
     if (next.length < 8) throw new BadRequestException('The new password needs at least 8 characters');
     await this.requirePassword(user, body.currentPassword);
-    await this.db.run('UPDATE users SET password_hash = ? WHERE id = ?', [await hashPassword(next), user.id]);
+    await this.db.run('UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?', [
+      await hashPassword(next),
+      user.id,
+    ]);
     // Every other browser is signed out; this one stays.
+    const token = readSessionCookie(req.headers.cookie);
+    await this.db.run('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?', [user.id, token ? hashToken(token) : '']);
+    return { ok: true };
+  }
+
+  /**
+   * For someone who just signed in with the default password from an invite: sets their own.
+   * It needs no current password (they typed it a moment ago to sign in) but works only while
+   * the account is still marked as being on its default password.
+   */
+  @Post('me/first-password')
+  @HttpCode(200)
+  async firstPassword(@CurrentUser() user: AuthUser, @Req() req: Request, @Body() body: Record<string, unknown>) {
+    if (!user.mustChangePassword) throw new ForbiddenException('Use Change password in Settings');
+    const next = text(body.newPassword, 'New password', 200);
+    if (next.length < 8) throw new BadRequestException('The new password needs at least 8 characters');
+    if (next === defaultPassword(user.name)) throw new BadRequestException('Choose a password different from the starting one');
+    await this.db.run('UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?', [
+      await hashPassword(next),
+      user.id,
+    ]);
     const token = readSessionCookie(req.headers.cookie);
     await this.db.run('DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?', [user.id, token ? hashToken(token) : '']);
     return { ok: true };
@@ -130,7 +154,7 @@ export class SecurityController {
     if (next.length < 8) throw new BadRequestException('The new password needs at least 8 characters');
     const reset = await this.findReset(body.token);
     await this.db.run(
-      `UPDATE users SET password_hash = ?, totp_secret = NULL, totp_pending = NULL, totp_last_step = NULL,
+      `UPDATE users SET password_hash = ?, must_change_password = 0, totp_secret = NULL, totp_pending = NULL, totp_last_step = NULL,
               recovery_codes = NULL WHERE id = ?`,
       [await hashPassword(next), reset.userId],
     );

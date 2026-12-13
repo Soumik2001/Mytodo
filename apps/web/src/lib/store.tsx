@@ -7,6 +7,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { io, type Socket } from "socket.io-client";
 import { toast } from "sonner";
 import { api, ApiError, uploadFile } from "@/lib/api";
+import { MessageToast } from "@/components/message-toast";
 import { disablePush, notifyInBackground } from "@/lib/push";
 import {
   apiOrigin,
@@ -76,10 +77,13 @@ type Store = Data & {
   switchTeam: (teamId: number) => void;
   createTeam: (name: string) => void;
   removeMember: (memberId: number) => void;
-  inviteMember: (name: string, email: string, jobTitle: string, role: Role) => void;
+  /** Adds someone to the team. Resolves to their id and whether they already had an account, or null if it failed. */
+  inviteMember: (name: string, email: string, jobTitle: string, role: Role) => Promise<{ id: number; existing?: boolean; defaultPassword?: string } | null>;
   setRole: (memberId: number, role: Role) => void;
   renameTeam: (name: string) => void;
   sendMessage: (chat: ChatKey, text: string, file?: File) => Promise<void>;
+  /** Sends a GIF picked from search: the API stores a copy, which then goes out like any file. */
+  sendGif: (chat: ChatKey, gifId: string) => Promise<void>;
   setAvatar: (photo: File) => Promise<void>;
   removeAvatar: () => Promise<void>;
   saveNotifyPrefs: (prefs: NotifyPrefs) => void;
@@ -96,6 +100,9 @@ export type NewTask = Pick<Task, "title" | "description" | "client" | "priority"
 export type StageInput = Pick<Stage, "name" | "color" | "kind"> & { id?: number };
 
 type MessageEvent = {
+  id: number;
+  teamId: number;
+  teamName: string;
   senderId: number;
   senderName: string;
   recipientId: number | null;
@@ -144,10 +151,11 @@ type ApiMessage = {
 };
 
 async function load(): Promise<Data> {
-  const [apiMe, teams] = await Promise.all([
-    api<Me & { avatarFileId: number | null }>("/auth/me"),
-    api<Me["teams"]>("/team/mine"),
-  ]);
+  const apiMe = await api<Me & { avatarFileId: number | null }>("/auth/me");
+  // Someone on a default password can do nothing else until they choose their own. This is
+  // checked before any other request, because the API refuses all of them with a 403.
+  if (apiMe.mustChangePassword) throw new ApiError(428, "Choose your own password first");
+  const teams = await api<Me["teams"]>("/team/mine");
   const me: Me = {
     ...apiMe,
     teams,
@@ -215,7 +223,7 @@ async function load(): Promise<Data> {
         seen: m.removed
           ? "Removed from the team"
           : m.invited
-          ? "Invite sent"
+          ? "Has not signed in yet"
           : online
             ? "Online"
             : m.lastSeenAt
@@ -279,6 +287,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       setError("");
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) router.replace("/login");
+      else if (e instanceof ApiError && e.status === 428) router.replace("/welcome");
       else setError(e instanceof Error ? e.message : "Could not load data");
     }
   }, [router]);
@@ -298,12 +307,44 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const [typing, setTyping] = useState<Store["typing"]>(null);
   const viewRef = useRef({ pathname, activeChat });
+  const peopleRef = useRef<Member[]>([]);
+  const everyone = data?.everyone;
   const prefsRef = useRef<NotifyPrefs>({ review: true, tasks: true, direct: true, team: true });
   const notifyPrefs = data?.me.notifyPrefs;
   useEffect(() => {
     viewRef.current = { pathname, activeChat };
     if (notifyPrefs) prefsRef.current = notifyPrefs;
-  }, [pathname, activeChat, notifyPrefs]);
+    if (everyone) peopleRef.current = everyone;
+  }, [pathname, activeChat, notifyPrefs, everyone]);
+
+  // A click on a system notification arrives here: from the service worker to a tab that is
+  // already open, or in the address ("#chat=<team>:<chat>") of a tab it opened for the purpose.
+  const myTeam = data?.me.teamId;
+  useEffect(() => {
+    if (myTeam === undefined) return;
+    const open = async (url: string, message?: { teamId: number; chat: ChatKey }) => {
+      if (message) {
+        // The conversation may be in another of the user's teams.
+        if (message.teamId !== myTeam) {
+          await api("/team/switch", { method: "POST", body: { teamId: message.teamId } }).catch(() => {});
+          await refresh();
+        }
+        setActiveChat(message.chat);
+      }
+      router.push(url);
+    };
+    const fromHash = /^#chat=(\d+):(team|\d+)$/.exec(location.hash);
+    if (fromHash) {
+      history.replaceState(null, "", location.pathname);
+      void open("/chat", { teamId: Number(fromHash[1]), chat: fromHash[2] === "team" ? "team" : Number(fromHash[2]) });
+    }
+    if (!("serviceWorker" in navigator)) return;
+    const onMessage = (e: globalThis.MessageEvent) => {
+      if (e.data?.type === "open") void open(e.data.url ?? "/", e.data.message);
+    };
+    navigator.serviceWorker.addEventListener("message", onMessage);
+    return () => navigator.serviceWorker.removeEventListener("message", onMessage);
+  }, [myTeam, refresh, router]);
 
   // The unread count goes in the browser tab title, so it shows while another tab is in front.
   const totalUnread = data?.totalUnread ?? 0;
@@ -326,7 +367,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     // When this tab is in the background, a system notification is shown instead of a toast.
     socket.on("notify", async (n: { text: string; href: string }) => {
       refresh();
-      if (await notifyInBackground("Mytodo", n.text, n.href)) return;
+      if (await notifyInBackground({ title: "Mytodo", body: n.text, url: n.href })) return;
       toast(n.text, { action: { label: "Open", onClick: () => router.push(n.href) } });
     });
     socket.on("message", async (m: MessageEvent) => {
@@ -335,18 +376,43 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       if (m.senderId === myId) return;
       const chat: ChatKey = m.recipientId === null ? "team" : m.senderId;
       if (!prefsRef.current[chat === "team" ? "team" : "direct"]) return; // switched off in Settings
-      if (await notifyInBackground(m.senderName, m.text || `Sent a file: ${m.fileName}`, "/chat")) return;
+      const body = m.text || `Sent a file: ${m.fileName}`;
+      const meta = { id: m.id, teamId: m.teamId, chat };
+      // Tab in the background: a system notification, with Reply and Mark as read.
+      const title = chat === "team" ? `${m.senderName} in ${m.teamName}` : m.senderName;
+      if (await notifyInBackground({ title, body, url: "/chat", message: meta })) return;
       const view = viewRef.current;
       if (view.pathname === "/chat" && view.activeChat === chat) return; // already reading it
-      toast(`${m.senderName}: ${m.text || m.fileName}`, {
-        action: {
-          label: "Reply",
-          onClick: () => {
-            setActiveChat(chat);
-            router.push("/chat");
-          },
-        },
-      });
+      // Elsewhere in the app: a card with the sender, the message and a reply box.
+      toast.custom(
+        (id) => (
+          <MessageToast
+            sender={peopleRef.current.find((p) => p.id === m.senderId)}
+            name={m.senderName}
+            where={chat === "team" ? m.teamName : "Direct message"}
+            text={body}
+            onDismiss={() => toast.dismiss(id)}
+            onOpen={() => {
+              toast.dismiss(id);
+              setActiveChat(chat);
+              router.push("/chat");
+            }}
+            onReply={async (text) => {
+              try {
+                await api("/messages", { method: "POST", body: { to: chat, text, teamId: m.teamId } });
+                // Answering it means it has been read.
+                await api("/messages/read", { method: "POST", body: { chat, messageId: m.id, teamId: m.teamId } });
+                refresh();
+                return true;
+              } catch (e) {
+                toast.error(e instanceof Error ? e.message : "The reply could not be sent");
+                return false;
+              }
+            }}
+          />
+        ),
+        { duration: 15_000 }
+      );
     });
     socket.on("typing", (t: { chat: ChatKey; name: string }) => {
       setTyping(t);
@@ -486,8 +552,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           });
         });
       },
-      inviteMember(name, email, jobTitle, role) {
-        change("/members/invite", "POST", { name, email, jobTitle, role }, `${name} was added to the team`);
+      async inviteMember(name, email, jobTitle, role) {
+        try {
+          const added = await api<{ id: number; existing?: boolean; defaultPassword?: string }>("/members/invite", {
+            method: "POST",
+            body: { name, email, jobTitle, role },
+          });
+          if (added.existing) toast.success(`${name} already has an account and is now in this team`);
+          await refresh();
+          return added;
+        } catch (e) {
+          toast.error(e instanceof Error ? e.message : "Could not add them");
+          return null;
+        }
       },
       setRole(memberId, role) {
         const name = data.everyone.find((m) => m.id === memberId)?.name;
@@ -502,6 +579,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           await api("/messages", { method: "POST", body: { to: chat, text, fileId: uploaded?.id } });
         } catch (e) {
           toast.error(e instanceof Error ? e.message : "The message could not be sent");
+        }
+        await refresh();
+      },
+      async sendGif(chat, gifId) {
+        try {
+          const saved = await api<{ id: number }>(`/gifs/${gifId}/save`, { method: "POST" });
+          await api("/messages", { method: "POST", body: { to: chat, text: "", fileId: saved.id } });
+        } catch (e) {
+          toast.error(e instanceof Error ? e.message : "The GIF could not be sent");
         }
         await refresh();
       },

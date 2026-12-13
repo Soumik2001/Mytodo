@@ -84,7 +84,8 @@ export class FeedController {
   @Post('messages/read')
   @HttpCode(200)
   async markChatRead(@CurrentUser() user: AuthUser, @Body() body: Record<string, unknown>) {
-    const chat = `t${user.teamId}:${body.chat === 'team' ? 'team' : int(body.chat, 'Chat')}`;
+    const { teamId } = await this.teamOf(user, body);
+    const chat = `t${teamId}:${body.chat === 'team' ? 'team' : int(body.chat, 'Chat')}`;
     const messageId = int(body.messageId, 'Message');
     await this.db.run(
       `INSERT INTO chat_reads (user_id, chat_key, last_message_id) VALUES (?, ?, ?)
@@ -96,39 +97,63 @@ export class FeedController {
     return { ok: true };
   }
 
+  /**
+   * The team a chat request is about. Normally the one the browser is looking at; a reply sent
+   * from a system notification names the team itself (`teamId`), because the notification may be
+   * about another of the user's teams.
+   */
+  private async teamOf(user: AuthUser, body: Record<string, unknown>) {
+    if (body.teamId == null || Number(body.teamId) === user.teamId) return { teamId: user.teamId, teamName: user.teamName };
+    const teamId = int(body.teamId, 'Team');
+    if (!(await this.team.activeMember(teamId, user.id))) throw new NotFoundException('You are not in that team');
+    const [team] = await this.db.query<{ name: string }>('SELECT name FROM teams WHERE id = ?', [teamId]);
+    return { teamId, teamName: team.name };
+  }
+
   /** `fileId` is a file uploaded through POST /files; a message needs text, a file, or both. */
   @Post('messages')
   async send(@CurrentUser() user: AuthUser, @Body() body: Record<string, unknown>) {
+    const { teamId, teamName } = await this.teamOf(user, body);
     const file = body.fileId == null ? null : await this.files.findOwn(int(body.fileId, 'File'), user);
     const fileName = file?.name ?? null;
     const message = text(body.text, 'Message', 5000, !file);
     const recipient = body.to === 'team' ? null : int(body.to, 'Recipient');
 
     if (recipient !== null) {
-      const member = await this.team.activeMember(user.teamId, recipient);
+      const member = await this.team.activeMember(teamId, recipient);
       if (!member) throw new NotFoundException('That member is not in your team');
     }
 
     const result = await this.db.run(
       'INSERT INTO messages (team_id, sender_id, recipient_id, body, file_id) VALUES (?, ?, ?, ?, ?)',
-      [user.teamId, user.id, recipient, message, file?.id ?? null],
+      [teamId, user.id, recipient, message, file?.id ?? null],
     );
     // Push the message to everyone who can see it: the whole team, or the two people in a 1:1 chat.
-    const event = { senderId: user.id, senderName: user.name, recipientId: recipient, text: message, fileName };
+    const event = {
+      id: result.insertId,
+      teamId,
+      teamName,
+      senderId: user.id,
+      senderName: user.name,
+      recipientId: recipient,
+      text: message,
+      fileName,
+    };
     const pushBody = message || `Sent a file: ${fileName}`;
     if (recipient === null) {
-      this.realtime.toTeam(user.teamId, 'message', event);
+      this.realtime.toTeam(teamId, 'message', event);
       // Teammates who do not have the app open get a push instead.
       const others = await this.db.query<{ user_id: number }>(
         'SELECT user_id FROM team_members WHERE team_id = ? AND removed_at IS NULL AND user_id <> ?',
-        [user.teamId, user.id],
+        [teamId, user.id],
       );
       for (const { user_id } of others) {
         if (!this.realtime.isOnline(user_id) && (await this.team.wants(user_id, 'team'))) {
           void this.push.sendToUser(user_id, {
-            title: `${user.name} in ${user.teamName}`,
+            title: `${user.name} in ${teamName}`,
             body: pushBody,
             url: '/chat',
+            message: { id: result.insertId, teamId, chat: 'team' },
           });
         }
       }
@@ -142,7 +167,12 @@ export class FeedController {
           `${user.name} sent you a message`,
           '/chat',
         ]);
-        void this.push.sendToUser(recipient, { title: user.name, body: pushBody, url: '/chat' });
+        void this.push.sendToUser(recipient, {
+          title: user.name,
+          body: pushBody,
+          url: '/chat',
+          message: { id: result.insertId, teamId, chat: user.id },
+        });
       }
     }
     return { id: result.insertId };
