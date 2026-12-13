@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, NotFoundException, Post } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, NotFoundException, Param, Patch, Post } from '@nestjs/common';
 import { canManage, CurrentUser, type AuthUser } from './auth/auth.guard.js';
 import { Db } from './db.js';
 import { FilesService } from './files.service.js';
@@ -56,7 +56,8 @@ export class FeedController {
       `SELECT m.id, m.sender_id AS senderId, m.recipient_id AS recipientId, m.body,
               COALESCE(f.original_name, m.file_name) AS fileName,
               f.id AS fileId, f.mime_type AS fileMime, f.size_bytes AS fileSize,
-              m.reply_to_id AS replyToId, m.mentions, m.created_at AS createdAt
+              m.reply_to_id AS replyToId, m.mentions, m.created_at AS createdAt,
+              m.edited_at IS NOT NULL AS edited, m.deleted_at IS NOT NULL AS deleted
          FROM messages m LEFT JOIN files f ON f.id = m.file_id
         WHERE m.team_id = ? AND (m.recipient_id IS NULL OR m.recipient_id = ? OR m.sender_id = ?)
         ORDER BY m.created_at, m.id`,
@@ -109,6 +110,66 @@ export class FeedController {
     if (!(await this.team.activeMember(teamId, user.id))) throw new NotFoundException('You are not in that team');
     const [team] = await this.db.query<{ name: string }>('SELECT name FROM teams WHERE id = ?', [teamId]);
     return { teamId, teamName: team.name };
+  }
+
+  /** One of the signed-in user's own messages in the team they are looking at; 404 for anything else. */
+  private async ownMessage(id: string, user: AuthUser) {
+    const [message] = await this.db.query<{ id: number; recipient_id: number | null; file_id: number | null }>(
+      'SELECT id, recipient_id, file_id FROM messages WHERE id = ? AND team_id = ? AND sender_id = ? AND deleted_at IS NULL',
+      [int(id, 'Message'), user.teamId, user.id],
+    );
+    if (!message) throw new NotFoundException('That message is not yours to change');
+    return message;
+  }
+
+  /** Everyone who can see a message reloads the conversation. */
+  private announce(user: AuthUser, recipient: number | null) {
+    if (recipient === null) this.realtime.toTeam(user.teamId, 'changed');
+    else {
+      this.realtime.toUser(recipient, 'changed');
+      this.realtime.toUser(user.id, 'changed');
+    }
+  }
+
+  /** Changes the text of your own message. It is then shown as edited. */
+  @Patch('messages/:id')
+  async edit(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() body: Record<string, unknown>) {
+    const message = await this.ownMessage(id, user);
+    // A message with a file may have its caption removed; one without must keep some text.
+    const newText = text(body.text, 'Message', 5000, message.file_id === null);
+    let mentions: number[] = [];
+    if (message.recipient_id === null && newText.includes('@')) {
+      const members = await this.db.query<{ id: number; name: string }>(
+        `SELECT u.id, u.name FROM team_members tm JOIN users u ON u.id = tm.user_id
+          WHERE tm.team_id = ? AND tm.removed_at IS NULL AND u.id <> ?`,
+        [user.teamId, user.id],
+      );
+      mentions = findMentions(newText, members);
+    }
+    await this.db.run('UPDATE messages SET body = ?, mentions = ?, edited_at = NOW() WHERE id = ?', [
+      newText,
+      mentions.length ? JSON.stringify(mentions) : null,
+      message.id,
+    ]);
+    this.announce(user, message.recipient_id);
+    return { ok: true };
+  }
+
+  /**
+   * Deletes your own message for everyone. The row stays, emptied, so the conversation shows
+   * "This message was deleted" and replies to it still make sense; its file is removed from disk.
+   */
+  @Delete('messages/:id')
+  async remove(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    const message = await this.ownMessage(id, user);
+    const file = message.file_id === null ? null : await this.files.find(message.file_id, user).catch(() => null);
+    await this.db.run(
+      "UPDATE messages SET body = '', file_name = NULL, file_id = NULL, mentions = NULL, deleted_at = NOW() WHERE id = ?",
+      [message.id],
+    );
+    if (file) await this.files.remove(file);
+    this.announce(user, message.recipient_id);
+    return { ok: true };
   }
 
   /** `fileId` is a file uploaded through POST /files; a message needs text, a file, or both. */

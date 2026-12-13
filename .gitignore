@@ -1,3 +1,6 @@
 node_modules
 # Third-party Claude skills installed for this project (about 12 MB). Reinstall them rather than committing them.
 .claude/skills/
+
+# Setup guide for another computer: it contains the passwords and keys from .env
+Mytodo-setup-guide.docx

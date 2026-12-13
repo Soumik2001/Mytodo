@@ -4,10 +4,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   File as FileIcon,
+  Ban,
   Paperclip,
+  Pencil,
   Reply,
   Send,
   Smile,
+  Trash2,
   Upload,
   Users,
   X,
@@ -34,6 +37,31 @@ function TypingDots() {
   );
 }
 
+/** One of the small round buttons beside a message. */
+function MessageAction({
+  label,
+  title,
+  onClick,
+  children,
+}: {
+  label: string;
+  title: string;
+  onClick: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={label}
+      title={title}
+      className="flex size-8 items-center justify-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground"
+    >
+      {children}
+    </button>
+  );
+}
+
 export default function ChatPage() {
   const {
     everyone,
@@ -43,6 +71,8 @@ export default function ChatPage() {
     setActiveChat,
     sendMessage,
     sendGif,
+    editMessage,
+    deleteMessage,
     typing,
     sendTyping,
     unread,
@@ -58,6 +88,11 @@ export default function ChatPage() {
     chat: ChatKey;
     message: Message;
   } | null>(null);
+  // One of your own messages being changed, and one waiting for "Delete?" to be answered.
+  const [edit, setEdit] = useState<{ chat: ChatKey; message: Message } | null>(
+    null,
+  );
+  const [deleting, setDeleting] = useState<number | null>(null);
   const [flash, setFlash] = useState<number | null>(null); // a quoted message that was just jumped to
   // For choosing someone after typing "@": where the cursor is, which name is lit, and an "@"
   // whose list was closed with Escape.
@@ -84,13 +119,17 @@ export default function ChatPage() {
     activeChat === "team" ? null : people.find((m) => m.id === activeChat);
   const thread = messages[activeChat] ?? [];
   const typingHere = typing?.chat === activeChat ? typing : null;
-  const replyingTo = reply?.chat === activeChat ? reply.message : null;
+  const editing = edit?.chat === activeChat ? edit.message : null;
+  const replyingTo =
+    !editing && reply?.chat === activeChat ? reply.message : null;
   const nameOf = (msg: Message) =>
     msg.from === "me"
       ? "You"
       : (everyone.find((m) => m.id === msg.from)?.name ?? "Someone");
   const snippet = (msg: Message) =>
-    msg.text || `File: ${msg.file?.name ?? msg.lostFileName ?? ""}`;
+    msg.deleted
+      ? "This message was deleted"
+      : msg.text || `File: ${msg.file?.name ?? msg.lostFileName ?? ""}`;
 
   // Mentions work in the team chat only: a 1:1 chat has nobody else to call.
   const mention = activeChat === "team" ? mentionAt(draft, caret) : null;
@@ -121,8 +160,30 @@ export default function ChatPage() {
     });
   }
 
+  function startEdit(message: Message) {
+    setEdit({ chat: activeChat, message });
+    setReply(null);
+    setPending(null);
+    setDeleting(null);
+    setDraft(message.text);
+    requestAnimationFrame(() => {
+      messageInput.current?.focus();
+      messageInput.current?.setSelectionRange(
+        message.text.length,
+        message.text.length,
+      );
+    });
+  }
+
+  function stopEdit() {
+    setEdit(null);
+    setDraft("");
+  }
+
   function replyTo(message: Message) {
+    if (message.deleted) return; // nothing left to answer
     window.getSelection()?.removeAllRanges(); // a double click also selects a word
+    if (editing) stopEdit();
     setReply({ chat: activeChat, message });
     messageInput.current?.focus();
   }
@@ -194,6 +255,16 @@ export default function ChatPage() {
   async function send(e: React.FormEvent) {
     e.preventDefault();
     setPicker(null);
+    if (editing) {
+      // A message with a file may be left with no caption; one without needs some text.
+      if ((!draft.trim() && !editing.file) || sending) return;
+      setSending(true);
+      if (draft.trim() !== editing.text)
+        await editMessage(editing.id, draft.trim());
+      stopEdit();
+      setSending(false);
+      return;
+    }
     if ((!draft.trim() && !pending) || sending) return;
     setSending(true);
     await sendMessage(
@@ -240,6 +311,7 @@ export default function ChatPage() {
   const preview = (key: ChatKey) => {
     const last = lastOf(key);
     if (!last) return "No messages yet";
+    if (last.deleted) return "Message deleted";
     return last.text || `File: ${last.file?.name ?? last.lostFileName}`;
   };
   const hasFiles = (e: React.DragEvent) =>
@@ -418,7 +490,7 @@ export default function ChatPage() {
                   className="min-w-0"
                   // Double click (double tap on a phone) answers this message.
                   onDoubleClick={() => replyTo(msg)}
-                  title="Double click to reply"
+                  title={msg.deleted ? undefined : "Double click to reply"}
                 >
                   {sender && activeChat === "team" && (
                     <p className="mb-0.5 text-xs text-muted-foreground">
@@ -435,7 +507,15 @@ export default function ChatPage() {
                         : "rounded-bl-sm bg-muted",
                     )}
                   >
-                    {quoted(msg)}
+                    {msg.deleted && (
+                      <p className="flex items-center gap-1.5 italic opacity-70">
+                        <Ban className="size-3.5 shrink-0" />
+                        {mine
+                          ? "You deleted this message"
+                          : "This message was deleted"}
+                      </p>
+                    )}
+                    {!msg.deleted && quoted(msg)}
                     {msg.file && <Attachment file={msg.file} />}
                     {msg.lostFileName && (
                       <p className="flex items-center gap-2 font-medium">
@@ -472,19 +552,67 @@ export default function ChatPage() {
                       mine && "text-right",
                     )}
                   >
+                    {msg.edited && !msg.deleted && "edited · "}
                     {msg.time}
                   </p>
                 </div>
-                {/* The same as a double click, for a keyboard and for anyone who does not know the shortcut. */}
-                <button
-                  type="button"
-                  onClick={() => replyTo(msg)}
-                  aria-label={`Reply to ${nameOf(msg)}`}
-                  title="Reply"
-                  className="mt-1 flex size-8 shrink-0 items-center justify-center rounded-full text-muted-foreground opacity-0 hover:bg-muted hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
-                >
-                  <Reply className="size-4" />
-                </button>
+                {/* Shown on hover, and always (faintly) on a touch screen, which has no hover. */}
+                {!msg.deleted &&
+                  (deleting === msg.id ? (
+                    <div className="mt-1 flex shrink-0 items-center gap-1 text-xs">
+                      <span className="font-medium">Delete for everyone?</span>
+                      <Button
+                        type="button"
+                        variant="destructive"
+                        size="sm"
+                        onClick={() => {
+                          setDeleting(null);
+                          if (editing?.id === msg.id) stopEdit();
+                          if (reply?.message.id === msg.id) setReply(null);
+                          deleteMessage(msg.id);
+                        }}
+                      >
+                        Delete
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setDeleting(null)}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  ) : (
+                    <div className="mt-1 flex shrink-0 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-60">
+                      <MessageAction
+                        label={`Reply to ${nameOf(msg)}`}
+                        title="Reply"
+                        onClick={() => replyTo(msg)}
+                      >
+                        <Reply className="size-4" />
+                      </MessageAction>
+                      {/* Only your own messages can be changed or deleted. */}
+                      {mine && (
+                        <>
+                          <MessageAction
+                            label="Edit this message"
+                            title="Edit"
+                            onClick={() => startEdit(msg)}
+                          >
+                            <Pencil className="size-4" />
+                          </MessageAction>
+                          <MessageAction
+                            label="Delete this message"
+                            title="Delete"
+                            onClick={() => setDeleting(msg.id)}
+                          >
+                            <Trash2 className="size-4" />
+                          </MessageAction>
+                        </>
+                      )}
+                    </div>
+                  ))}
               </div>
             );
           })}
@@ -586,6 +714,29 @@ export default function ChatPage() {
               onClose={closePicker}
             />
           )}
+          {editing && (
+            <div className="flex items-center gap-3 border-t bg-muted/50 px-4 py-2">
+              <Pencil className="size-4 shrink-0 text-primary" />
+              <div className="min-w-0 flex-1 border-l-2 border-primary pl-2">
+                <p className="text-xs font-semibold text-primary">
+                  Editing your message
+                </p>
+                <p className="truncate text-xs text-muted-foreground">
+                  {snippet(editing)}
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="size-10"
+                aria-label="Cancel editing"
+                onClick={stopEdit}
+              >
+                <X />
+              </Button>
+            </div>
+          )}
           {replyingTo && (
             <div className="flex items-center gap-3 border-t bg-muted/50 px-4 py-2">
               <Reply className="size-4 shrink-0 text-primary" />
@@ -629,6 +780,7 @@ export default function ChatPage() {
               size="icon"
               className="size-10"
               aria-label="Attach a file"
+              disabled={!!editing} // editing changes the text only
               title="Attach a file. You can also drag one in, or paste a picture."
               onClick={() => fileInput.current?.click()}
             >
@@ -673,6 +825,8 @@ export default function ChatPage() {
                     e.stopPropagation();
                     setMentionClosed(mention!.start);
                   }
+                } else if (e.key === "Escape" && editing) {
+                  stopEdit();
                 } else if (e.key === "Escape" && replyingTo) {
                   setReply(null);
                 }
@@ -698,8 +852,12 @@ export default function ChatPage() {
               type="submit"
               size="icon"
               className="size-10"
-              aria-label="Send"
-              disabled={(!draft.trim() && !pending) || sending}
+              aria-label={editing ? "Save the change" : "Send"}
+              disabled={
+                (editing
+                  ? !draft.trim() && !editing.file
+                  : !draft.trim() && !pending) || sending
+              }
             >
               <Send />
             </Button>

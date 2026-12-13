@@ -163,6 +163,10 @@ export type Message = {
   replyTo?: number;
   /** Ids of the people mentioned with @ (team chat only). */
   mentions: number[];
+  /** The sender changed the text after sending. */
+  edited?: boolean;
+  /** The sender deleted it: nothing is left but the fact that there was a message. */
+  deleted?: boolean;
 };
 // Conversation key: "team" for the group chat, or a member id for a 1:1 chat.
 export type ChatKey = "team" | number;

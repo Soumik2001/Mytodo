@@ -85,6 +85,9 @@ type Store = Data & {
   sendMessage: (chat: ChatKey, text: string, file?: File, replyTo?: number) => Promise<void>;
   /** Sends a GIF picked from search: the API stores a copy, which then goes out like any file. */
   sendGif: (chat: ChatKey, gifId: string) => Promise<void>;
+  /** Change or delete one of your own messages. */
+  editMessage: (id: number, text: string) => Promise<void>;
+  deleteMessage: (id: number) => Promise<void>;
   setAvatar: (photo: File) => Promise<void>;
   removeAvatar: () => Promise<void>;
   saveNotifyPrefs: (prefs: NotifyPrefs) => void;
@@ -152,6 +155,8 @@ type ApiMessage = {
   fileSize: number | null;
   replyToId: number | null;
   mentions: number[] | null;
+  edited: 0 | 1;
+  deleted: 0 | 1;
   createdAt: string;
 };
 
@@ -182,7 +187,7 @@ async function load(): Promise<Data> {
   for (const m of messages) {
     const key = m.recipientId === null ? "team" : m.senderId === me.id ? m.recipientId : m.senderId;
     // Unread: from someone else, and newer than what this user has read in that conversation.
-    if (m.senderId !== me.id && m.id > Math.max(read.floor, read.reads[key] ?? 0)) {
+    if (m.senderId !== me.id && !m.deleted && m.id > Math.max(read.floor, read.reads[key] ?? 0)) {
       unread[key] = (unread[key] ?? 0) + 1;
     }
     (threads[key] ??= []).push({
@@ -197,6 +202,8 @@ async function load(): Promise<Data> {
       lostFileName: m.fileId === null ? (m.fileName ?? undefined) : undefined,
       replyTo: m.replyToId ?? undefined,
       mentions: m.mentions ?? [],
+      edited: !!m.edited,
+      deleted: !!m.deleted,
     });
   }
 
@@ -592,6 +599,23 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           await api("/messages", { method: "POST", body: { to: chat, text, fileId: uploaded?.id, replyTo } });
         } catch (e) {
           toast.error(e instanceof Error ? e.message : "The message could not be sent");
+        }
+        await refresh();
+      },
+      async editMessage(id, text) {
+        try {
+          await api(`/messages/${id}`, { method: "PATCH", body: { text } });
+        } catch (e) {
+          toast.error(e instanceof Error ? e.message : "The message could not be changed");
+        }
+        await refresh();
+      },
+      async deleteMessage(id) {
+        try {
+          await api(`/messages/${id}`, { method: "DELETE" });
+          toast.success("Message deleted");
+        } catch (e) {
+          toast.error(e instanceof Error ? e.message : "The message could not be deleted");
         }
         await refresh();
       },

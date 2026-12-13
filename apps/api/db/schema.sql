@@ -159,7 +159,7 @@ CREATE TABLE IF NOT EXISTS task_files (
   FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
--- messages.file_id, messages.reply_to_id, messages.mentions and users.avatar_file_id are added by db/setup.mjs (addColumnIfMissing),
+-- messages.file_id, messages.reply_to_id, messages.mentions, messages.edited_at, messages.deleted_at and users.avatar_file_id are added by db/setup.mjs (addColumnIfMissing),
 -- so an existing database gains them without losing data.
 
 -- One row per browser that has turned on push notifications for a user.

@@ -48,6 +48,9 @@ await addColumnIfMissing('users', 'notify_prefs', 'JSON NULL');
 // A chat message can quote an earlier one, and can mention people (a JSON list of user ids).
 await addColumnIfMissing('messages', 'reply_to_id', 'INT UNSIGNED NULL');
 await addColumnIfMissing('messages', 'mentions', 'JSON NULL');
+// Set when the sender edits or deletes a message. A deleted message keeps its row, emptied.
+await addColumnIfMissing('messages', 'edited_at', 'DATETIME NULL');
+await addColumnIfMissing('messages', 'deleted_at', 'DATETIME NULL');
 // Which task an activity line is about, so a member's feed can be limited to their own tasks.
 await addColumnIfMissing('activity', 'task_id', 'INT UNSIGNED NULL');
 // The admin role was added later. On an existing database, the person who created each team becomes its admin.
