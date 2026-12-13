@@ -81,7 +81,8 @@ type Store = Data & {
   inviteMember: (name: string, email: string, jobTitle: string, role: Role) => Promise<{ id: number; existing?: boolean; defaultPassword?: string } | null>;
   setRole: (memberId: number, role: Role) => void;
   renameTeam: (name: string) => void;
-  sendMessage: (chat: ChatKey, text: string, file?: File) => Promise<void>;
+  /** `replyTo` is the id of the message being answered. */
+  sendMessage: (chat: ChatKey, text: string, file?: File, replyTo?: number) => Promise<void>;
   /** Sends a GIF picked from search: the API stores a copy, which then goes out like any file. */
   sendGif: (chat: ChatKey, gifId: string) => Promise<void>;
   setAvatar: (photo: File) => Promise<void>;
@@ -106,6 +107,8 @@ type MessageEvent = {
   senderId: number;
   senderName: string;
   recipientId: number | null;
+  /** Ids of the people the message mentions with @. */
+  mentions?: number[];
   text: string;
   fileName: string | null;
 };
@@ -147,6 +150,8 @@ type ApiMessage = {
   fileId: number | null;
   fileMime: string | null;
   fileSize: number | null;
+  replyToId: number | null;
+  mentions: number[] | null;
   createdAt: string;
 };
 
@@ -190,6 +195,8 @@ async function load(): Promise<Data> {
           ? { id: m.fileId, name: m.fileName ?? "File", mime: m.fileMime ?? "", size: m.fileSize ?? 0 }
           : undefined,
       lostFileName: m.fileId === null ? (m.fileName ?? undefined) : undefined,
+      replyTo: m.replyToId ?? undefined,
+      mentions: m.mentions ?? [],
     });
   }
 
@@ -375,11 +382,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       refresh();
       if (m.senderId === myId) return;
       const chat: ChatKey = m.recipientId === null ? "team" : m.senderId;
-      if (!prefsRef.current[chat === "team" ? "team" : "direct"]) return; // switched off in Settings
+      // Being mentioned gets through even when team chat notifications are switched off in Settings.
+      const mentioned = myId !== undefined && !!m.mentions?.includes(myId);
+      if (!mentioned && !prefsRef.current[chat === "team" ? "team" : "direct"]) return;
       const body = m.text || `Sent a file: ${m.fileName}`;
       const meta = { id: m.id, teamId: m.teamId, chat };
       // Tab in the background: a system notification, with Reply and Mark as read.
-      const title = chat === "team" ? `${m.senderName} in ${m.teamName}` : m.senderName;
+      const title = mentioned
+        ? `${m.senderName} mentioned you in ${m.teamName}`
+        : chat === "team"
+          ? `${m.senderName} in ${m.teamName}`
+          : m.senderName;
       if (await notifyInBackground({ title, body, url: "/chat", message: meta })) return;
       const view = viewRef.current;
       if (view.pathname === "/chat" && view.activeChat === chat) return; // already reading it
@@ -389,7 +402,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           <MessageToast
             sender={peopleRef.current.find((p) => p.id === m.senderId)}
             name={m.senderName}
-            where={chat === "team" ? m.teamName : "Direct message"}
+            where={mentioned ? `mentioned you in ${m.teamName}` : chat === "team" ? m.teamName : "Direct message"}
             text={body}
             onDismiss={() => toast.dismiss(id)}
             onOpen={() => {
@@ -573,10 +586,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       renameTeam(name) {
         change("/team", "PATCH", { name }, "Team renamed");
       },
-      async sendMessage(chat, text, file) {
+      async sendMessage(chat, text, file, replyTo) {
         try {
           const uploaded = file ? await uploadFile(file) : null;
-          await api("/messages", { method: "POST", body: { to: chat, text, fileId: uploaded?.id } });
+          await api("/messages", { method: "POST", body: { to: chat, text, fileId: uploaded?.id, replyTo } });
         } catch (e) {
           toast.error(e instanceof Error ? e.message : "The message could not be sent");
         }

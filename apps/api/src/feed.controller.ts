@@ -2,6 +2,7 @@ import { Body, Controller, Get, HttpCode, NotFoundException, Post } from '@nestj
 import { canManage, CurrentUser, type AuthUser } from './auth/auth.guard.js';
 import { Db } from './db.js';
 import { FilesService } from './files.service.js';
+import { findMentions } from './mentions.js';
 import { PushService } from './push.service.js';
 import { RealtimeGateway } from './realtime.gateway.js';
 import { TeamService } from './team.service.js';
@@ -55,7 +56,7 @@ export class FeedController {
       `SELECT m.id, m.sender_id AS senderId, m.recipient_id AS recipientId, m.body,
               COALESCE(f.original_name, m.file_name) AS fileName,
               f.id AS fileId, f.mime_type AS fileMime, f.size_bytes AS fileSize,
-              m.created_at AS createdAt
+              m.reply_to_id AS replyToId, m.mentions, m.created_at AS createdAt
          FROM messages m LEFT JOIN files f ON f.id = m.file_id
         WHERE m.team_id = ? AND (m.recipient_id IS NULL OR m.recipient_id = ? OR m.sender_id = ?)
         ORDER BY m.created_at, m.id`,
@@ -124,9 +125,37 @@ export class FeedController {
       if (!member) throw new NotFoundException('That member is not in your team');
     }
 
+    // A reply quotes an earlier message, which must be in this same conversation.
+    let replyTo: number | null = null;
+    if (body.replyTo != null) {
+      replyTo = int(body.replyTo, 'Reply');
+      const [quoted] = await this.db.query<{ sender_id: number; recipient_id: number | null }>(
+        'SELECT sender_id, recipient_id FROM messages WHERE id = ? AND team_id = ?',
+        [replyTo, teamId],
+      );
+      const sameChat =
+        quoted &&
+        (recipient === null
+          ? quoted.recipient_id === null
+          : (quoted.sender_id === user.id && quoted.recipient_id === recipient) ||
+            (quoted.sender_id === recipient && quoted.recipient_id === user.id));
+      if (!sameChat) throw new NotFoundException('The message you are replying to is not in this conversation');
+    }
+
+    // In the team chat, "@Full Name" mentions that person.
+    let mentions: number[] = [];
+    if (recipient === null && message.includes('@')) {
+      const members = await this.db.query<{ id: number; name: string }>(
+        `SELECT u.id, u.name FROM team_members tm JOIN users u ON u.id = tm.user_id
+          WHERE tm.team_id = ? AND tm.removed_at IS NULL AND u.id <> ?`,
+        [teamId, user.id],
+      );
+      mentions = findMentions(message, members);
+    }
+
     const result = await this.db.run(
-      'INSERT INTO messages (team_id, sender_id, recipient_id, body, file_id) VALUES (?, ?, ?, ?, ?)',
-      [teamId, user.id, recipient, message, file?.id ?? null],
+      'INSERT INTO messages (team_id, sender_id, recipient_id, body, file_id, reply_to_id, mentions) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [teamId, user.id, recipient, message, file?.id ?? null, replyTo, mentions.length ? JSON.stringify(mentions) : null],
     );
     // Push the message to everyone who can see it: the whole team, or the two people in a 1:1 chat.
     const event = {
@@ -138,6 +167,7 @@ export class FeedController {
       recipientId: recipient,
       text: message,
       fileName,
+      mentions,
     };
     const pushBody = message || `Sent a file: ${fileName}`;
     if (recipient === null) {
@@ -148,9 +178,19 @@ export class FeedController {
         [teamId, user.id],
       );
       for (const { user_id } of others) {
-        if (!this.realtime.isOnline(user_id) && (await this.team.wants(user_id, 'team'))) {
+        // Being mentioned gets through even with team chat notifications switched off,
+        // and leaves a line under the bell.
+        const mentioned = mentions.includes(user_id);
+        if (mentioned) {
+          await this.db.run('INSERT INTO notifications (user_id, text, href) VALUES (?, ?, ?)', [
+            user_id,
+            `${user.name} mentioned you in ${teamName}`,
+            '/chat',
+          ]);
+        }
+        if (!this.realtime.isOnline(user_id) && (mentioned || (await this.team.wants(user_id, 'team')))) {
           void this.push.sendToUser(user_id, {
-            title: `${user.name} in ${teamName}`,
+            title: mentioned ? `${user.name} mentioned you in ${teamName}` : `${user.name} in ${teamName}`,
             body: pushBody,
             url: '/chat',
             message: { id: result.insertId, teamId, chat: 'team' },

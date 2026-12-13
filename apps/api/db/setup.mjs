@@ -45,6 +45,9 @@ async function addColumnIfMissing(table, column, definition) {
 }
 await addColumnIfMissing('messages', 'file_id', 'INT UNSIGNED NULL, ADD FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE SET NULL');
 await addColumnIfMissing('users', 'notify_prefs', 'JSON NULL');
+// A chat message can quote an earlier one, and can mention people (a JSON list of user ids).
+await addColumnIfMissing('messages', 'reply_to_id', 'INT UNSIGNED NULL');
+await addColumnIfMissing('messages', 'mentions', 'JSON NULL');
 // Which task an activity line is about, so a member's feed can be limited to their own tasks.
 await addColumnIfMissing('activity', 'task_id', 'INT UNSIGNED NULL');
 // The admin role was added later. On an existing database, the person who created each team becomes its admin.
@@ -135,6 +138,7 @@ await addColumnIfMissing('users', 'avatar_file_id', 'INT UNSIGNED NULL, ADD FORE
 // They are (re)checked here because a database first created on a MyISAM default has none of them.
 const FOREIGN_KEYS = [
   ['sessions', 'user_id', 'users', 'CASCADE'],
+  ['messages', 'reply_to_id', 'messages', 'SET NULL'],
   ['teams', 'created_by', 'users', 'RESTRICT'],
   ['team_members', 'team_id', 'teams', 'CASCADE'],
   ['team_members', 'user_id', 'users', 'CASCADE'],

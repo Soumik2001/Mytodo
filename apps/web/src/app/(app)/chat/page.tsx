@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   File as FileIcon,
   Paperclip,
+  Reply,
   Send,
   Smile,
   Upload,
@@ -18,8 +19,9 @@ import { ChatPicker, type PickerMode } from "@/components/chat-pickers";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import { formatSize, type ChatKey } from "@/lib/data";
+import { formatSize, type ChatKey, type Message } from "@/lib/data";
 import { isOnlyEmoji } from "@/lib/emoji";
+import { mentionAt, withMentions } from "@/lib/mentions";
 import { useStore } from "@/lib/store";
 
 function TypingDots() {
@@ -51,6 +53,17 @@ export default function ChatPage() {
   const messageInput = useRef<HTMLInputElement>(null);
   const [threadOpen, setThreadOpen] = useState(false); // mobile shows one pane at a time
   const [draft, setDraft] = useState("");
+  // The message being answered, with the conversation it belongs to so it cannot leak into another.
+  const [reply, setReply] = useState<{
+    chat: ChatKey;
+    message: Message;
+  } | null>(null);
+  const [flash, setFlash] = useState<number | null>(null); // a quoted message that was just jumped to
+  // For choosing someone after typing "@": where the cursor is, which name is lit, and an "@"
+  // whose list was closed with Escape.
+  const [caret, setCaret] = useState(0);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionClosed, setMentionClosed] = useState<number | null>(null);
   const [sending, setSending] = useState(false);
   const [dropping, setDropping] = useState(false); // a file is being dragged over the conversation
   // File chosen but not sent yet, with a local preview address when it is a picture.
@@ -71,6 +84,56 @@ export default function ChatPage() {
     activeChat === "team" ? null : people.find((m) => m.id === activeChat);
   const thread = messages[activeChat] ?? [];
   const typingHere = typing?.chat === activeChat ? typing : null;
+  const replyingTo = reply?.chat === activeChat ? reply.message : null;
+  const nameOf = (msg: Message) =>
+    msg.from === "me"
+      ? "You"
+      : (everyone.find((m) => m.id === msg.from)?.name ?? "Someone");
+  const snippet = (msg: Message) =>
+    msg.text || `File: ${msg.file?.name ?? msg.lostFileName ?? ""}`;
+
+  // Mentions work in the team chat only: a 1:1 chat has nobody else to call.
+  const mention = activeChat === "team" ? mentionAt(draft, caret) : null;
+  const mentionChoices =
+    mention && mention.start !== mentionClosed
+      ? people
+          .filter(
+            (m) =>
+              m.name
+                .toLowerCase()
+                .split(" ")
+                .some((w) => w.startsWith(mention.query)) ||
+              m.name.toLowerCase().startsWith(mention.query),
+          )
+          .slice(0, 6)
+      : [];
+  const mentionLit = Math.min(mentionIndex, mentionChoices.length - 1);
+
+  function pickMention(name: string) {
+    if (!mention) return;
+    const before = draft.slice(0, mention.start) + `@${name} `;
+    setDraft(before + draft.slice(caret));
+    setCaret(before.length);
+    setMentionIndex(0);
+    requestAnimationFrame(() => {
+      messageInput.current?.focus();
+      messageInput.current?.setSelectionRange(before.length, before.length);
+    });
+  }
+
+  function replyTo(message: Message) {
+    window.getSelection()?.removeAllRanges(); // a double click also selects a word
+    setReply({ chat: activeChat, message });
+    messageInput.current?.focus();
+  }
+
+  function jumpTo(id: number) {
+    document
+      .getElementById(`msg-${id}`)
+      ?.scrollIntoView({ block: "center", behavior: "smooth" });
+    setFlash(id);
+    setTimeout(() => setFlash((now) => (now === id ? null : now)), 1600);
+  }
 
   function setPending(file: File | null) {
     if (pendingFile?.preview) URL.revokeObjectURL(pendingFile.preview);
@@ -133,11 +196,45 @@ export default function ChatPage() {
     setPicker(null);
     if ((!draft.trim() && !pending) || sending) return;
     setSending(true);
-    await sendMessage(activeChat, draft.trim(), pending ?? undefined);
+    await sendMessage(
+      activeChat,
+      draft.trim(),
+      pending ?? undefined,
+      replyingTo?.id,
+    );
     setDraft("");
+    setReply(null);
     setPending(null);
     setSending(false);
   }
+
+  // The message a reply answers, shown at the top of its bubble. Clicking it jumps to the original.
+  const quoted = (msg: Message) => {
+    if (!msg.replyTo) return null;
+    const original = thread.find((m) => m.id === msg.replyTo);
+    const mine = msg.from === "me";
+    return (
+      <button
+        type="button"
+        disabled={!original}
+        onClick={() => original && jumpTo(original.id)}
+        className={cn(
+          "mb-1 block w-full rounded-lg border-l-4 px-2 py-1 text-left text-xs",
+          msg.file && "mx-0",
+          mine
+            ? "border-primary-foreground/70 bg-black/15"
+            : "border-primary bg-background/60",
+        )}
+      >
+        <span className="block font-semibold">
+          {original ? nameOf(original) : "Message"}
+        </span>
+        <span className="line-clamp-2 break-words opacity-80">
+          {original ? snippet(original) : "This message is no longer available"}
+        </span>
+      </button>
+    );
+  };
 
   const lastOf = (key: ChatKey) => (messages[key] ?? []).at(-1);
   const preview = (key: ChatKey) => {
@@ -309,10 +406,20 @@ export default function ChatPage() {
             return (
               <div
                 key={msg.id}
-                className={cn("flex max-w-[80%] gap-2", mine && "self-end")}
+                id={`msg-${msg.id}`}
+                className={cn(
+                  "group flex max-w-[80%] items-start gap-2 rounded-2xl transition-colors duration-700",
+                  mine && "flex-row-reverse self-end",
+                  flash === msg.id && "bg-primary-soft",
+                )}
               >
                 {sender && <MemberAvatar member={sender} size="sm" />}
-                <div className="min-w-0">
+                <div
+                  className="min-w-0"
+                  // Double click (double tap on a phone) answers this message.
+                  onDoubleClick={() => replyTo(msg)}
+                  title="Double click to reply"
+                >
                   {sender && activeChat === "team" && (
                     <p className="mb-0.5 text-xs text-muted-foreground">
                       {sender.name}
@@ -328,6 +435,7 @@ export default function ChatPage() {
                         : "rounded-bl-sm bg-muted",
                     )}
                   >
+                    {quoted(msg)}
                     {msg.file && <Attachment file={msg.file} />}
                     {msg.lostFileName && (
                       <p className="flex items-center gap-2 font-medium">
@@ -346,7 +454,15 @@ export default function ChatPage() {
                             "text-3xl leading-tight",
                         )}
                       >
-                        {msg.text}
+                        {withMentions(
+                          msg.text,
+                          everyone
+                            .filter((m) => msg.mentions.includes(m.id))
+                            .map((m) => m.name),
+                          mine
+                            ? "font-semibold underline underline-offset-2"
+                            : "font-semibold text-primary",
+                        )}
                       </p>
                     )}
                   </div>
@@ -359,6 +475,16 @@ export default function ChatPage() {
                     {msg.time}
                   </p>
                 </div>
+                {/* The same as a double click, for a keyboard and for anyone who does not know the shortcut. */}
+                <button
+                  type="button"
+                  onClick={() => replyTo(msg)}
+                  aria-label={`Reply to ${nameOf(msg)}`}
+                  title="Reply"
+                  className="mt-1 flex size-8 shrink-0 items-center justify-center rounded-full text-muted-foreground opacity-0 hover:bg-muted hover:text-foreground focus-visible:opacity-100 group-hover:opacity-100"
+                >
+                  <Reply className="size-4" />
+                </button>
               </div>
             );
           })}
@@ -413,6 +539,41 @@ export default function ChatPage() {
         )}
 
         <div className="relative">
+          {mentionChoices.length > 0 && (
+            <ul
+              role="listbox"
+              aria-label="Mention someone"
+              className="absolute bottom-full left-2 z-20 mb-2 w-64 max-w-[calc(100%-1rem)] overflow-hidden rounded-xl border bg-popover p-1 text-popover-foreground shadow-lg"
+            >
+              {mentionChoices.map((m, i) => (
+                <li key={m.id} role="option" aria-selected={i === mentionLit}>
+                  <button
+                    type="button"
+                    // mousedown, not click, so the message box keeps the cursor
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      pickMention(m.name);
+                    }}
+                    onMouseEnter={() => setMentionIndex(i)}
+                    className={cn(
+                      "flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left",
+                      i === mentionLit && "bg-muted",
+                    )}
+                  >
+                    <MemberAvatar member={m} size="sm" />
+                    <span className="min-w-0 flex-1 truncate font-medium">
+                      {m.name}
+                    </span>
+                    {m.online && (
+                      <span className="text-xs text-muted-foreground">
+                        online
+                      </span>
+                    )}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
           {picker && (
             <ChatPicker
               mode={picker}
@@ -425,6 +586,30 @@ export default function ChatPage() {
               onClose={closePicker}
             />
           )}
+          {replyingTo && (
+            <div className="flex items-center gap-3 border-t bg-muted/50 px-4 py-2">
+              <Reply className="size-4 shrink-0 text-primary" />
+              <div className="min-w-0 flex-1 border-l-2 border-primary pl-2">
+                <p className="text-xs font-semibold text-primary">
+                  Replying to {nameOf(replyingTo)}
+                </p>
+                <p className="truncate text-xs text-muted-foreground">
+                  {snippet(replyingTo)}
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="size-10"
+                aria-label="Cancel the reply"
+                onClick={() => setReply(null)}
+              >
+                <X />
+              </Button>
+            </div>
+          )}
+
           <form
             onSubmit={send}
             className="flex items-center gap-1 border-t p-3 sm:gap-2"
@@ -466,7 +651,31 @@ export default function ChatPage() {
               value={draft}
               onChange={(e) => {
                 setDraft(e.target.value);
+                setCaret(e.target.selectionStart ?? e.target.value.length);
+                setMentionIndex(0);
                 sendTyping(activeChat);
+              }}
+              onSelect={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
+              onKeyDown={(e) => {
+                if (mentionChoices.length > 0) {
+                  // While the list of names is open, the arrow keys, Enter and Tab belong to it.
+                  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                    e.preventDefault();
+                    const step = e.key === "ArrowDown" ? 1 : -1;
+                    setMentionIndex(
+                      (mentionLit + step + mentionChoices.length) %
+                        mentionChoices.length,
+                    );
+                  } else if (e.key === "Enter" || e.key === "Tab") {
+                    e.preventDefault();
+                    pickMention(mentionChoices[mentionLit].name);
+                  } else if (e.key === "Escape") {
+                    e.stopPropagation();
+                    setMentionClosed(mention!.start);
+                  }
+                } else if (e.key === "Escape" && replyingTo) {
+                  setReply(null);
+                }
               }}
               onPaste={(e) => {
                 // A copied screenshot or file is attached; pasted text goes into the box as usual.
@@ -476,7 +685,13 @@ export default function ChatPage() {
                 }
               }}
               aria-label="Message"
-              placeholder={pending ? "Add a caption" : "Write a message"}
+              placeholder={
+                pending
+                  ? "Add a caption"
+                  : replyingTo
+                    ? "Write a reply"
+                    : "Write a message"
+              }
               className="h-10"
             />
             <Button

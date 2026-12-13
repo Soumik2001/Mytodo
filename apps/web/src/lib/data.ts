@@ -159,6 +159,10 @@ export type Message = {
   file?: FileInfo;
   /** Older messages kept only a file name, with nothing stored to open. */
   lostFileName?: string;
+  /** The id of the earlier message this one answers. */
+  replyTo?: number;
+  /** Ids of the people mentioned with @ (team chat only). */
+  mentions: number[];
 };
 // Conversation key: "team" for the group chat, or a member id for a 1:1 chat.
 export type ChatKey = "team" | number;
