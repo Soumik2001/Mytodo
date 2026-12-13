@@ -1,0 +1,228 @@
+// Creates the tables and, if the database is empty, loads the starting team and tasks.
+//   npm run db:setup            create tables, seed only when there are no users
+//   npm run db:setup -- --reset drop every Mytodo table first, then create and seed
+import { randomBytes, scryptSync } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import mysql from 'mysql2/promise';
+
+process.loadEnvFile(join(import.meta.dirname, '..', '.env'));
+const env = process.env;
+if (!env.SEED_PASSWORD) throw new Error('Set SEED_PASSWORD in apps/api/.env first.');
+
+const db = await mysql.createConnection({
+  host: env.DB_HOST,
+  port: Number(env.DB_PORT),
+  user: env.DB_USER,
+  password: env.DB_PASSWORD,
+  database: env.DB_NAME,
+  multipleStatements: true,
+});
+
+const tables = [
+  'chat_reads', 'password_resets', 'push_subscriptions', 'task_files', 'files', 'notifications', 'messages', 'activity', 'task_status_history',
+  'tasks', 'team_members', 'teams', 'sessions', 'users',
+];
+if (process.argv.includes('--reset')) {
+  // users and files reference each other, so the checks are off while dropping.
+  await db.query(`SET FOREIGN_KEY_CHECKS = 0; DROP TABLE IF EXISTS ${tables.join(', ')}; SET FOREIGN_KEY_CHECKS = 1`);
+  console.log('Dropped existing tables. Files already in the uploads folder are not deleted.');
+}
+
+await db.query(readFileSync(join(import.meta.dirname, 'schema.sql'), 'utf8'));
+// Columns added after the first version. Safe to run on a database that already has data.
+async function addColumnIfMissing(table, column, definition) {
+  const [found] = await db.query(
+    'SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?',
+    [table, column],
+  );
+  if (found.length === 0) {
+    await db.query(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    console.log(`Added ${table}.${column}.`);
+    return true;
+  }
+  return false;
+}
+await addColumnIfMissing('messages', 'file_id', 'INT UNSIGNED NULL, ADD FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE SET NULL');
+await addColumnIfMissing('users', 'notify_prefs', 'JSON NULL');
+// Which task an activity line is about, so a member's feed can be limited to their own tasks.
+await addColumnIfMissing('activity', 'task_id', 'INT UNSIGNED NULL');
+// The admin role was added later. On an existing database, the person who created each team becomes its admin.
+const [[roleColumn]] = await db.query(
+  "SELECT COLUMN_TYPE AS type FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'team_members' AND column_name = 'role'",
+);
+if (!roleColumn.type.includes('admin')) {
+  await db.query("ALTER TABLE team_members MODIFY role ENUM('admin', 'manager', 'member') NOT NULL DEFAULT 'member'");
+  await db.query("UPDATE team_members tm JOIN teams t ON t.id = tm.team_id AND t.created_by = tm.user_id SET tm.role = 'admin'");
+  console.log('Added the admin role; each team creator is now its admin.');
+}
+// Messages up to this id count as read for the user. It is set to the newest message when the
+// column is first added, so unread counts start from zero instead of counting all old messages.
+if (await addColumnIfMissing('users', 'chat_read_floor', 'INT UNSIGNED NOT NULL DEFAULT 0')) {
+  await db.query('UPDATE users SET chat_read_floor = (SELECT COALESCE(MAX(id), 0) FROM messages)');
+}
+// Two-factor sign-in: the authenticator secret, a secret waiting to be confirmed, the last
+// 30-second step a code was accepted for (so a code cannot be used twice), and hashed recovery codes.
+await addColumnIfMissing('users', 'totp_secret', 'VARCHAR(64) NULL');
+await addColumnIfMissing('users', 'totp_pending', 'VARCHAR(64) NULL');
+await addColumnIfMissing('users', 'totp_last_step', 'BIGINT NULL');
+await addColumnIfMissing('users', 'recovery_codes', 'JSON NULL');
+await addColumnIfMissing('users', 'avatar_file_id', 'INT UNSIGNED NULL, ADD FOREIGN KEY (avatar_file_id) REFERENCES files(id) ON DELETE SET NULL');
+console.log('Tables are in place.');
+
+const [[{ users }]] = await db.query('SELECT COUNT(*) AS users FROM users');
+if (users > 0) {
+  console.log('Users already exist, so no starting data was loaded.');
+  await db.end();
+  process.exit(0);
+}
+
+// Same format as src/auth/password.ts: "salt:hash", both hex.
+function hashPassword(password) {
+  const salt = randomBytes(16);
+  return `${salt.toString('hex')}:${scryptSync(password, salt, 64).toString('hex')}`;
+}
+
+// [name, job title, minutes since last seen]
+const people = [
+  ['Sara Lindqvist', 'Manager', 0],
+  ['Priya Nair', 'Designer', 1],
+  ['Daniel Okafor', 'Developer', 1],
+  ['Mei Tanaka', 'Designer', 1],
+  ['Lucas Ferreira', 'Copywriter', 40],
+  ['Aisha Rahman', 'Photo editor', 1],
+  ['Tomás Herrera', 'Developer', 180],
+  ['Hannah Schmidt', 'Account manager', 1],
+  ['Kwame Mensah', 'Video editor', 1500],
+];
+const hash = hashPassword(env.SEED_PASSWORD);
+const ids = [];
+for (const [name, title, minutes] of people) {
+  const first = name.split(' ')[0].toLowerCase().normalize('NFD').replace(/[^a-z]/g, '');
+  const [r] = await db.query(
+    `INSERT INTO users (name, email, password_hash, job_title, last_seen_at)
+     VALUES (?, ?, ?, ?, NOW() - INTERVAL ? MINUTE)`,
+    [name, `${first}@northfield.example`, hash, title, minutes],
+  );
+  ids.push(r.insertId);
+}
+const [sara, ...members] = ids;
+
+const [team] = await db.query('INSERT INTO teams (name, created_by) VALUES (?, ?)', ['Design studio', sara]);
+const teamId = team.insertId;
+await db.query('INSERT INTO team_members (team_id, user_id, role) VALUES ?', [
+  ids.map((id) => [teamId, id, id === sara ? 'admin' : 'member']),
+]);
+
+// [title, client, status, priority, member index, due in days, hours in review]
+const tasks = [
+  ['Brand guidelines PDF, final export', 'Lumen Optics', 'progress', 'urgent', 0, -5],
+  ['Social media templates, set of 6', 'Corner Bakery', 'progress', 'high', 0, 4],
+  ['Menu board redesign', 'Corner Bakery', 'assigned', 'high', 0, 8],
+  ['Trade show banner artwork', 'Northgate Gym', 'revision', 'urgent', 0, 6],
+  ['Business card reprint files', 'Harbour Dental', 'assigned', 'medium', 0, 10],
+  ['Packaging label variants', 'Oakline Furniture', 'progress', 'high', 0, 12],
+  ['Icon refresh for web app', 'Internal', 'hold', 'low', 0, 20],
+  ['Checkout page bug on Safari', 'Oakline Furniture', 'progress', 'urgent', 1, 0],
+  ['Invoice template fix', 'Internal', 'review', 'medium', 1, 3, 24],
+  ['Booking form validation', 'Harbour Dental', 'progress', 'high', 1, 5],
+  ['Site speed audit fixes', 'Northgate Gym', 'assigned', 'high', 1, 9],
+  ['Cookie banner update', 'Lumen Optics', 'revision', 'medium', 1, 7],
+  ['Staging server cleanup', 'Internal', 'hold', 'low', 1, 15],
+  ['Homepage banner revisions for client', 'Harbour Dental', 'review', 'high', 2, 2, 48],
+  ['Icon set for mobile menu', 'Northgate Gym', 'progress', 'high', 2, -3],
+  ['Landing page mockups, round 2', 'Lumen Optics', 'progress', 'high', 2, 6],
+  ['Email header illustrations', 'Corner Bakery', 'assigned', 'medium', 2, 9],
+  ['Class timetable poster', 'Northgate Gym', 'revision', 'medium', 2, 8],
+  ['Stock photo shortlist', 'Oakline Furniture', 'assigned', 'low', 2, 14],
+  ['Newsletter layout for December', 'Corner Bakery', 'review', 'low', 3, 4, 2],
+  ['Blog post: winter opening hours', 'Harbour Dental', 'progress', 'medium', 3, 1],
+  ['Product descriptions, sofa range', 'Oakline Furniture', 'progress', 'urgent', 3, 3],
+  ['About page rewrite', 'Lumen Optics', 'assigned', 'high', 3, 10],
+  ['Membership FAQ copy', 'Northgate Gym', 'revision', 'medium', 3, 7],
+  ['Product photo retouching, batch 3', 'Oakline Furniture', 'review', 'high', 4, 2, 6],
+  ['Team photos colour correction', 'Harbour Dental', 'progress', 'medium', 4, 1],
+  ['Lookbook image selection', 'Oakline Furniture', 'progress', 'high', 4, 6],
+  ['Storefront photos, cropping', 'Corner Bakery', 'assigned', 'medium', 4, 11],
+  ['Archive old shoots', 'Internal', 'hold', 'low', 4, 25],
+  ['Contact form spam filter', 'Harbour Dental', 'progress', 'urgent', 5, -1],
+  ['Newsletter signup integration', 'Corner Bakery', 'progress', 'medium', 5, 5],
+  ['Image lazy loading', 'Oakline Furniture', 'assigned', 'medium', 5, 9],
+  ['Analytics dashboard embed', 'Northgate Gym', 'revision', 'low', 5, 12],
+  ['Monthly report for client', 'Northgate Gym', 'progress', 'high', 6, 2],
+  ['Quarterly review deck', 'Lumen Optics', 'progress', 'medium', 6, 8],
+  ['Contract renewal notes', 'Harbour Dental', 'assigned', 'medium', 6, 13],
+  ['Client feedback survey', 'Internal', 'hold', 'low', 6, 18],
+  ['Promo video subtitles', 'Northgate Gym', 'progress', 'high', 7, 4],
+  ['Recipe reel edit', 'Corner Bakery', 'revision', 'medium', 7, 9],
+  ['Showroom walkthrough footage', 'Oakline Furniture', 'assigned', 'low', 7, 16],
+  ['Logo refresh, round 1', 'Lumen Optics', 'completed', 'high', 0, -2],
+  ['Homepage hero video', 'Northgate Gym', 'completed', 'medium', 7, -4],
+  ['Price list PDF', 'Corner Bakery', 'completed', 'low', 3, -1],
+  ['SSL certificate renewal', 'Internal', 'completed', 'urgent', 1, -6],
+  ['Waiting room poster', 'Harbour Dental', 'completed', 'medium', 2, -3],
+  ['Logo refresh, round 2', 'Lumen Optics', 'submitted', 'high', 0, -1],
+  ['Autumn catalogue photos', 'Oakline Furniture', 'submitted', 'high', 4, -7],
+  ['Gym app onboarding copy', 'Northgate Gym', 'submitted', 'medium', 3, -2],
+  ['Website footer redesign', 'Corner Bakery', 'submitted', 'low', 1, -5],
+];
+for (const [title, client, status, priority, m, due, hours] of tasks) {
+  await db.query(
+    `INSERT INTO tasks (team_id, title, client, status, priority, assignee_id, created_by, due_date, submitted_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, CURDATE() + INTERVAL ? DAY, ${hours === undefined ? 'NULL' : 'NOW() - INTERVAL ? HOUR'})`,
+    [teamId, title, client, status, priority, members[m], sara, due, ...(hours === undefined ? [] : [hours])],
+  );
+}
+
+// [member index, text, minutes ago]
+const feed = [
+  [1, 'commented on “Checkout page bug on Safari”', 25],
+  [3, 'moved “Newsletter layout for December” to In Review', 120],
+  [6, 'moved “Logo refresh, round 2” to Submitted to Client', 180],
+  [4, 'moved “Product photo retouching, batch 3” to In Review', 360],
+  [7, 'started “Promo video subtitles”', 1500],
+];
+for (const [m, text, minutes] of feed) {
+  await db.query(
+    'INSERT INTO activity (team_id, user_id, text, created_at) VALUES (?, ?, ?, NOW() - INTERVAL ? MINUTE)',
+    [teamId, members[m], text, minutes],
+  );
+}
+
+// [sender (member index or 'sara'), recipient (same, or null for the team chat), text, file, minutes ago]
+const chat = [
+  [6, null, "Harbour Dental confirmed the banner copy, so Mei's revisions can go for review.", null, 190],
+  [2, null, 'Submitted. The mobile crop is the one to check.', null, 182],
+  ['sara', null, "Thanks both. I'll review it before lunch.", null, 178],
+  [0, null, 'Brand guidelines PDF is late on my side, the client changed the palette again.', null, 140],
+  [1, 'sara', 'Reproduced on Safari 17, fix is in progress.', null, 26],
+  [1, 'sara', 'Screenshot of the broken checkout step attached.', 'checkout-safari.png', 25],
+  [3, 'sara', 'Newsletter layout is in review whenever you have a minute.', null, 120],
+];
+const who = (x) => (x === 'sara' ? sara : x === null ? null : members[x]);
+for (const [from, to, body, file, minutes] of chat) {
+  await db.query(
+    `INSERT INTO messages (team_id, sender_id, recipient_id, body, file_name, created_at)
+     VALUES (?, ?, ?, ?, ?, NOW() - INTERVAL ? MINUTE)`,
+    [teamId, who(from), who(to), body, file, minutes],
+  );
+}
+
+// [text, href, minutes ago, already read]
+const notices = [
+  ['Daniel Okafor sent you a message', '/chat', 25, false],
+  ['Lucas Ferreira submitted “Newsletter layout for December” for review', '/', 120, false],
+  ['“Contact form spam filter” is 1 day overdue', '/tasks', 200, false],
+  ['Hannah Schmidt submitted “Logo refresh, round 2” to the client', '/tasks', 180, true],
+];
+for (const [text, href, minutes, read] of notices) {
+  await db.query(
+    `INSERT INTO notifications (user_id, text, href, created_at, read_at)
+     VALUES (?, ?, ?, NOW() - INTERVAL ? MINUTE, ${read ? 'NOW()' : 'NULL'})`,
+    [sara, text, href, minutes],
+  );
+}
+
+console.log(`Loaded ${people.length} users, 1 team, ${tasks.length} tasks.`);
+console.log('Manager sign-in: sara@northfield.example, password is SEED_PASSWORD in apps/api/.env');
+await db.end();

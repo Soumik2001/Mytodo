@@ -1,0 +1,342 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import { ArrowLeft, File as FileIcon, Paperclip, Send, Upload, Users, X } from "lucide-react";
+import { toast } from "sonner";
+import { Attachment } from "@/components/attachment";
+import { MemberAvatar, Panel } from "@/components/bits";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { cn } from "@/lib/utils";
+import { formatSize, type ChatKey } from "@/lib/data";
+import { useStore } from "@/lib/store";
+
+function TypingDots() {
+  return (
+    <span className="inline-flex items-center gap-1" aria-hidden>
+      {[0, 1, 2].map((i) => (
+        <span key={i} className="typing-dot size-1.5 rounded-full bg-current" />
+      ))}
+    </span>
+  );
+}
+
+export default function ChatPage() {
+  const { everyone, messages, me, activeChat, setActiveChat, sendMessage, typing, sendTyping, unread, markChatRead } =
+    useStore();
+  const [threadOpen, setThreadOpen] = useState(false); // mobile shows one pane at a time
+  const [draft, setDraft] = useState("");
+  const [sending, setSending] = useState(false);
+  const [dropping, setDropping] = useState(false); // a file is being dragged over the conversation
+  // File chosen but not sent yet, with a local preview address when it is a picture.
+  const [pendingFile, setPendingFile] = useState<{ file: File; preview: string | null } | null>(null);
+  const pending = pendingFile?.file ?? null;
+  const pendingPreview = pendingFile?.preview ?? null;
+  const fileInput = useRef<HTMLInputElement>(null);
+  const bottom = useRef<HTMLDivElement>(null);
+
+  // Anyone in the team can be messaged, managers included, except yourself.
+  const people = everyone.filter((m) => !m.invited && m.id !== me.id);
+  const partner = activeChat === "team" ? null : people.find((m) => m.id === activeChat);
+  const thread = messages[activeChat] ?? [];
+  const typingHere = typing?.chat === activeChat ? typing : null;
+
+  function setPending(file: File | null) {
+    if (pendingFile?.preview) URL.revokeObjectURL(pendingFile.preview);
+    setPendingFile(file ? { file, preview: file.type.startsWith("image/") ? URL.createObjectURL(file) : null } : null);
+  }
+
+  // One file per message, whether it was picked, dropped or pasted.
+  function attach(files: FileList | null | undefined) {
+    if (!files?.length) return;
+    setPending(files[0]);
+    if (files.length > 1) toast.info("Only the first file was attached. Send the others one at a time.");
+  }
+
+  useEffect(() => {
+    bottom.current?.scrollIntoView({ block: "nearest" });
+  }, [thread.length, activeChat, typingHere]);
+
+  // The open conversation counts as read while this tab is in front. On a phone only one pane
+  // shows at a time, so it must be the conversation pane.
+  const unreadHere = unread[activeChat] ?? 0;
+  useEffect(() => {
+    const markIfLooking = () => {
+      const paneShown = threadOpen || window.matchMedia("(min-width: 768px)").matches;
+      if (unreadHere > 0 && paneShown && !document.hidden) markChatRead(activeChat);
+    };
+    markIfLooking();
+    document.addEventListener("visibilitychange", markIfLooking);
+    return () => document.removeEventListener("visibilitychange", markIfLooking);
+  }, [unreadHere, activeChat, threadOpen, markChatRead]);
+
+  async function send(e: React.FormEvent) {
+    e.preventDefault();
+    if ((!draft.trim() && !pending) || sending) return;
+    setSending(true);
+    await sendMessage(activeChat, draft.trim(), pending ?? undefined);
+    setDraft("");
+    setPending(null);
+    setSending(false);
+  }
+
+  const lastOf = (key: ChatKey) => (messages[key] ?? []).at(-1);
+  const preview = (key: ChatKey) => {
+    const last = lastOf(key);
+    if (!last) return "No messages yet";
+    return last.text || `File: ${last.file?.name ?? last.lostFileName}`;
+  };
+  const hasFiles = (e: React.DragEvent) => e.dataTransfer.types.includes("Files");
+
+  return (
+    <Panel className="grid h-[calc(100dvh-11.5rem)] grid-cols-[minmax(0,1fr)] overflow-hidden md:h-[calc(100dvh-7.5rem)] md:grid-cols-[18rem_minmax(0,1fr)]">
+      <div className={cn("flex min-h-0 flex-col md:border-r", threadOpen && "max-md:hidden")}>
+        <h1 className="border-b px-4 py-3 text-base font-semibold">Chat</h1>
+        <ul className="min-h-0 flex-1 overflow-y-auto p-2">
+          {(["team", ...people.map((m) => m.id)] as ChatKey[]).map((key) => {
+            const m = key === "team" ? null : people.find((p) => p.id === key)!;
+            const count = unread[key] ?? 0;
+            const someoneTyping = typing?.chat === key;
+            return (
+              <li key={key}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveChat(key);
+                    setThreadOpen(true);
+                  }}
+                  className={cn(
+                    "flex w-full items-center gap-3 rounded-lg p-2 text-left transition-colors hover:bg-muted",
+                    activeChat === key && "bg-primary-soft hover:bg-primary-soft"
+                  )}
+                >
+                  {m ? (
+                    <MemberAvatar member={m} size="lg" showStatus />
+                  ) : (
+                    <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground">
+                      <Users className="size-4" />
+                    </span>
+                  )}
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-baseline justify-between gap-2">
+                      <span className={cn("truncate font-medium", count > 0 && "font-semibold")}>
+                        {m ? m.name : me.teamName}
+                      </span>
+                      <span
+                        className={cn("shrink-0 text-xs text-muted-foreground", count > 0 && "font-medium text-primary")}
+                      >
+                        {lastOf(key)?.time}
+                      </span>
+                    </span>
+                    <span className="flex items-center justify-between gap-2">
+                      <span
+                        className={cn(
+                          "truncate text-xs text-muted-foreground",
+                          count > 0 && "font-medium text-foreground",
+                          someoneTyping && "font-medium text-primary"
+                        )}
+                      >
+                        {someoneTyping ? (m ? "typing…" : `${typing.name.split(" ")[0]} is typing…`) : preview(key)}
+                      </span>
+                      {count > 0 && (
+                        <span
+                          aria-label={`${count} unread`}
+                          className="flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-primary px-1.5 text-xs font-semibold text-primary-foreground"
+                        >
+                          {count}
+                        </span>
+                      )}
+                    </span>
+                  </span>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+
+      <div
+        className={cn("relative flex min-h-0 flex-col", !threadOpen && "max-md:hidden")}
+        onDragEnter={(e) => hasFiles(e) && setDropping(true)}
+        onDragOver={(e) => {
+          if (!hasFiles(e)) return;
+          e.preventDefault(); // without this the browser opens the file instead of dropping it here
+          e.dataTransfer.dropEffect = "copy";
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node)) setDropping(false);
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDropping(false);
+          attach(e.dataTransfer.files);
+        }}
+      >
+        {dropping && (
+          <div className="pointer-events-none absolute inset-2 z-10 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-primary bg-primary-soft/95 text-primary">
+            <Upload className="size-8" />
+            <p className="font-semibold">Drop the file to attach it</p>
+          </div>
+        )}
+
+        <div className="flex items-center gap-3 border-b px-4 py-2.5">
+          <Button
+            variant="ghost"
+            size="icon"
+            className="size-10 md:hidden"
+            aria-label="Back to conversations"
+            onClick={() => setThreadOpen(false)}
+          >
+            <ArrowLeft />
+          </Button>
+          <div className="min-w-0">
+            <p className="truncate font-semibold">{partner ? partner.name : me.teamName}</p>
+            {/* Like a messaging app: the status line turns into "typing…" while they type. */}
+            <p
+              role="status"
+              className={cn("truncate text-xs text-muted-foreground", typingHere && "font-medium text-primary")}
+            >
+              {typingHere
+                ? partner
+                  ? "typing…"
+                  : `${typingHere.name} is typing…`
+                : partner
+                  ? partner.seen
+                  : `${people.length} members, ${people.filter((m) => m.online).length} online`}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4">
+          {thread.length === 0 && !typingHere && (
+            <p className="m-auto text-muted-foreground">
+              No messages yet. Say hello to {partner?.name.split(" ")[0] ?? "the team"}.
+            </p>
+          )}
+          {thread.map((msg) => {
+            const mine = msg.from === "me";
+            const sender = mine ? null : people.find((m) => m.id === msg.from);
+            return (
+              <div key={msg.id} className={cn("flex max-w-[80%] gap-2", mine && "self-end")}>
+                {sender && <MemberAvatar member={sender} size="sm" />}
+                <div className="min-w-0">
+                  {sender && activeChat === "team" && (
+                    <p className="mb-0.5 text-xs text-muted-foreground">{sender.name}</p>
+                  )}
+                  <div
+                    className={cn(
+                      "rounded-2xl",
+                      // A file sits close to the bubble's edge, like a photo in a messaging app.
+                      msg.file ? "p-1" : "px-3 py-2",
+                      mine ? "rounded-br-sm bg-primary text-primary-foreground" : "rounded-bl-sm bg-muted"
+                    )}
+                  >
+                    {msg.file && <Attachment file={msg.file} />}
+                    {msg.lostFileName && (
+                      <p className="flex items-center gap-2 font-medium">
+                        <FileIcon className="size-4 shrink-0" />
+                        {msg.lostFileName} (file not stored)
+                      </p>
+                    )}
+                    {msg.text && <p className={cn("break-words", msg.file && "px-2 pt-1.5 pb-1")}>{msg.text}</p>}
+                  </div>
+                  <p className={cn("mt-0.5 text-xs text-muted-foreground", mine && "text-right")}>{msg.time}</p>
+                </div>
+              </div>
+            );
+          })}
+          {typingHere && (
+            <div className="flex gap-2">
+              {(() => {
+                const typist = people.find((m) => m.name === typingHere.name);
+                return typist ? <MemberAvatar member={typist} size="sm" /> : null;
+              })()}
+              <div className="rounded-2xl rounded-bl-sm bg-muted px-3.5 py-3 text-muted-foreground">
+                <TypingDots />
+              </div>
+            </div>
+          )}
+          <div ref={bottom} />
+        </div>
+
+        {pending && (
+          <div className="flex items-center gap-3 border-t bg-muted/50 px-4 py-2">
+            {pendingPreview ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={pendingPreview} alt="" className="size-12 rounded-md object-cover" />
+            ) : (
+              <span className="flex size-12 items-center justify-center rounded-md bg-muted text-muted-foreground">
+                <FileIcon className="size-5" />
+              </span>
+            )}
+            <div className="min-w-0 flex-1">
+              <p className="truncate font-medium">{pending.name}</p>
+              <p className="text-xs text-muted-foreground">
+                {formatSize(pending.size)}, ready to send. Add a caption if you like.
+              </p>
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="size-10"
+              aria-label="Remove the attached file"
+              onClick={() => setPending(null)}
+            >
+              <X />
+            </Button>
+          </div>
+        )}
+
+        <form onSubmit={send} className="flex items-center gap-2 border-t p-3">
+          <input
+            ref={fileInput}
+            type="file"
+            className="hidden"
+            onChange={(e) => {
+              attach(e.target.files);
+              e.target.value = "";
+            }}
+          />
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-10"
+            aria-label="Attach a file"
+            title="Attach a file. You can also drag one in, or paste a picture."
+            onClick={() => fileInput.current?.click()}
+          >
+            <Paperclip />
+          </Button>
+          <Input
+            value={draft}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              sendTyping(activeChat);
+            }}
+            onPaste={(e) => {
+              // A copied screenshot or file is attached; pasted text goes into the box as usual.
+              if (e.clipboardData.files.length > 0) {
+                e.preventDefault();
+                attach(e.clipboardData.files);
+              }
+            }}
+            aria-label="Message"
+            placeholder={pending ? "Add a caption" : "Write a message"}
+            className="h-10"
+          />
+          <Button
+            type="submit"
+            size="icon"
+            className="size-10"
+            aria-label="Send"
+            disabled={(!draft.trim() && !pending) || sending}
+          >
+            <Send />
+          </Button>
+        </form>
+      </div>
+    </Panel>
+  );
+}

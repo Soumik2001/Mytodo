@@ -1,0 +1,152 @@
+import { Body, Controller, Get, HttpCode, NotFoundException, Post } from '@nestjs/common';
+import { canManage, CurrentUser, type AuthUser } from './auth/auth.guard.js';
+import { Db } from './db.js';
+import { FilesService } from './files.service.js';
+import { PushService } from './push.service.js';
+import { RealtimeGateway } from './realtime.gateway.js';
+import { TeamService } from './team.service.js';
+import { int, text } from './validate.js';
+
+/** Activity feed, notifications and chat messages. */
+@Controller()
+export class FeedController {
+  constructor(
+    private readonly db: Db,
+    private readonly team: TeamService,
+    private readonly realtime: RealtimeGateway,
+    private readonly files: FilesService,
+    private readonly push: PushService,
+  ) {}
+
+  /** The team's recent activity. A member sees only what they did and what happened to their own tasks. */
+  @Get('activity')
+  activity(@CurrentUser() user: AuthUser) {
+    const own = canManage(user)
+      ? ''
+      : ' AND (a.user_id = ? OR a.task_id IN (SELECT id FROM tasks WHERE assignee_id = ?))';
+    return this.db.query(
+      `SELECT a.id, a.user_id AS userId, u.name, a.text, a.created_at AS createdAt
+         FROM activity a JOIN users u ON u.id = a.user_id
+        WHERE a.team_id = ?${own} ORDER BY a.created_at DESC, a.id DESC LIMIT 20`,
+      canManage(user) ? [user.teamId] : [user.teamId, user.id, user.id],
+    );
+  }
+
+  @Get('notifications')
+  notifications(@CurrentUser() user: AuthUser) {
+    return this.db.query(
+      `SELECT id, text, href, read_at IS NOT NULL AS isRead, created_at AS createdAt
+         FROM notifications WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 20`,
+      [user.id],
+    );
+  }
+
+  @Post('notifications/read')
+  @HttpCode(200)
+  async markRead(@CurrentUser() user: AuthUser) {
+    await this.db.run('UPDATE notifications SET read_at = NOW() WHERE user_id = ? AND read_at IS NULL', [user.id]);
+    return { ok: true };
+  }
+
+  /** The team chat plus the signed-in user's own 1:1 messages. */
+  @Get('messages')
+  messages(@CurrentUser() user: AuthUser) {
+    return this.db.query(
+      `SELECT m.id, m.sender_id AS senderId, m.recipient_id AS recipientId, m.body,
+              COALESCE(f.original_name, m.file_name) AS fileName,
+              f.id AS fileId, f.mime_type AS fileMime, f.size_bytes AS fileSize,
+              m.created_at AS createdAt
+         FROM messages m LEFT JOIN files f ON f.id = m.file_id
+        WHERE m.team_id = ? AND (m.recipient_id IS NULL OR m.recipient_id = ? OR m.sender_id = ?)
+        ORDER BY m.created_at, m.id`,
+      [user.teamId, user.id, user.id],
+    );
+  }
+
+  /** How far the signed-in user has read each conversation, for unread counts. */
+  @Get('messages/reads')
+  async reads(@CurrentUser() user: AuthUser) {
+    const [rows, [me]] = await Promise.all([
+      this.db.query<{ chat_key: string; last_message_id: number }>(
+        'SELECT chat_key, last_message_id FROM chat_reads WHERE user_id = ?',
+        [user.id],
+      ),
+      this.db.query<{ chat_read_floor: number }>('SELECT chat_read_floor FROM users WHERE id = ?', [user.id]),
+    ]);
+    return {
+      floor: me?.chat_read_floor ?? 0,
+      reads: Object.fromEntries(rows.map((r) => [r.chat_key, r.last_message_id])),
+    };
+  }
+
+  /** Marks a conversation as read up to a message. `chat` is "team" or the other person's id. */
+  @Post('messages/read')
+  @HttpCode(200)
+  async markChatRead(@CurrentUser() user: AuthUser, @Body() body: Record<string, unknown>) {
+    const chat = body.chat === 'team' ? 'team' : String(int(body.chat, 'Chat'));
+    const messageId = int(body.messageId, 'Message');
+    await this.db.run(
+      `INSERT INTO chat_reads (user_id, chat_key, last_message_id) VALUES (?, ?, ?)
+       ON DUPLICATE KEY UPDATE last_message_id = GREATEST(last_message_id, VALUES(last_message_id))`,
+      [user.id, chat, messageId],
+    );
+    // The user's other tabs and devices drop their unread badge too.
+    this.realtime.toUser(user.id, 'changed');
+    return { ok: true };
+  }
+
+  /** `fileId` is a file uploaded through POST /files; a message needs text, a file, or both. */
+  @Post('messages')
+  async send(@CurrentUser() user: AuthUser, @Body() body: Record<string, unknown>) {
+    const file = body.fileId == null ? null : await this.files.findOwn(int(body.fileId, 'File'), user);
+    const fileName = file?.name ?? null;
+    const message = text(body.text, 'Message', 5000, !file);
+    const recipient = body.to === 'team' ? null : int(body.to, 'Recipient');
+
+    if (recipient !== null) {
+      const [member] = await this.db.query('SELECT 1 FROM team_members WHERE team_id = ? AND user_id = ?', [
+        user.teamId,
+        recipient,
+      ]);
+      if (!member) throw new NotFoundException('That member is not in your team');
+    }
+
+    const result = await this.db.run(
+      'INSERT INTO messages (team_id, sender_id, recipient_id, body, file_id) VALUES (?, ?, ?, ?, ?)',
+      [user.teamId, user.id, recipient, message, file?.id ?? null],
+    );
+    // Push the message to everyone who can see it: the whole team, or the two people in a 1:1 chat.
+    const event = { senderId: user.id, senderName: user.name, recipientId: recipient, text: message, fileName };
+    const pushBody = message || `Sent a file: ${fileName}`;
+    if (recipient === null) {
+      this.realtime.toTeam(user.teamId, 'message', event);
+      // Teammates who do not have the app open get a push instead.
+      const others = await this.db.query<{ user_id: number }>(
+        'SELECT user_id FROM team_members WHERE team_id = ? AND user_id <> ?',
+        [user.teamId, user.id],
+      );
+      for (const { user_id } of others) {
+        if (!this.realtime.isOnline(user_id) && (await this.team.wants(user_id, 'team'))) {
+          void this.push.sendToUser(user_id, {
+            title: `${user.name} in ${user.teamName}`,
+            body: pushBody,
+            url: '/chat',
+          });
+        }
+      }
+    } else {
+      this.realtime.toUser(recipient, 'message', event);
+      this.realtime.toUser(user.id, 'message', event);
+      // The stored notification is for someone who is offline now and opens the app later.
+      if (recipient !== user.id && !this.realtime.isOnline(recipient) && (await this.team.wants(recipient, 'direct'))) {
+        await this.db.run('INSERT INTO notifications (user_id, text, href) VALUES (?, ?, ?)', [
+          recipient,
+          `${user.name} sent you a message`,
+          '/chat',
+        ]);
+        void this.push.sendToUser(recipient, { title: user.name, body: pushBody, url: '/chat' });
+      }
+    }
+    return { id: result.insertId };
+  }
+}

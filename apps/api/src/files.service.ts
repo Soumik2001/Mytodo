@@ -1,0 +1,65 @@
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { mkdirSync } from 'node:fs';
+import { unlink } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { canManage, type AuthUser } from './auth/auth.guard.js';
+import { Db } from './db.js';
+
+export const UPLOAD_DIR = resolve(process.env.UPLOAD_DIR ?? 'uploads');
+export const MAX_UPLOAD_BYTES = Number(process.env.MAX_UPLOAD_MB ?? 50) * 1024 * 1024;
+mkdirSync(UPLOAD_DIR, { recursive: true });
+
+export type FileRow = {
+  id: number;
+  teamId: number;
+  uploaderId: number;
+  storedName: string;
+  name: string;
+  mime: string;
+  size: number;
+};
+
+const COLUMNS = `id, team_id AS teamId, uploader_id AS uploaderId, stored_name AS storedName,
+  original_name AS name, mime_type AS mime, size_bytes AS size`;
+
+@Injectable()
+export class FilesService {
+  constructor(private readonly db: Db) {}
+
+  pathOf(file: FileRow) {
+    return join(UPLOAD_DIR, file.storedName);
+  }
+
+  /**
+   * A file the user may see. It must be in their team and reachable through something they can
+   * see: their own upload, someone's profile photo, a team chat message, a 1:1 message they are
+   * part of, or a task they can see (any task for a manager or admin, their own for a member).
+   */
+  async find(id: number, user: AuthUser): Promise<FileRow> {
+    const [file] = await this.db.query<FileRow>(
+      `SELECT ${COLUMNS} FROM files f
+        WHERE f.id = ? AND f.team_id = ? AND (
+              f.uploader_id = ?
+           OR EXISTS (SELECT 1 FROM users u WHERE u.avatar_file_id = f.id)
+           OR EXISTS (SELECT 1 FROM messages m WHERE m.file_id = f.id
+                       AND (m.recipient_id IS NULL OR m.recipient_id = ? OR m.sender_id = ?))
+           OR EXISTS (SELECT 1 FROM task_files tf JOIN tasks t ON t.id = tf.task_id
+                       WHERE tf.file_id = f.id AND (? OR t.assignee_id = ?)))`,
+      [id, user.teamId, user.id, user.id, user.id, canManage(user), user.id],
+    );
+    if (!file) throw new NotFoundException('File not found');
+    return file;
+  }
+
+  /** A file the user may attach to a message, task or profile: they must have uploaded it themselves. */
+  async findOwn(id: number, user: AuthUser): Promise<FileRow> {
+    const file = await this.find(id, user);
+    if (file.uploaderId !== user.id) throw new BadRequestException('You can only attach files you uploaded');
+    return file;
+  }
+
+  async remove(file: FileRow) {
+    await this.db.run('DELETE FROM files WHERE id = ?', [file.id]);
+    await unlink(this.pathOf(file)).catch(() => {}); // already gone is fine
+  }
+}
