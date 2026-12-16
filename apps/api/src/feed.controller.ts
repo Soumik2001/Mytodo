@@ -44,8 +44,13 @@ export class FeedController {
 
   @Post('notifications/read')
   @HttpCode(200)
-  async markRead(@CurrentUser() user: AuthUser) {
-    await this.db.run('UPDATE notifications SET read_at = NOW() WHERE user_id = ? AND read_at IS NULL', [user.id]);
+  async markRead(@CurrentUser() user: AuthUser, @Body() body: Record<string, unknown> = {}) {
+    // With an id, only that notification (the one just opened); without, all of them.
+    const one = body?.id == null ? null : int(body.id, 'Notification');
+    await this.db.run(
+      `UPDATE notifications SET read_at = NOW() WHERE user_id = ? AND read_at IS NULL${one === null ? '' : ' AND id = ?'}`,
+      one === null ? [user.id] : [user.id, one],
+    );
     return { ok: true };
   }
 
@@ -246,7 +251,7 @@ export class FeedController {
           await this.db.run('INSERT INTO notifications (user_id, text, href) VALUES (?, ?, ?)', [
             user_id,
             `${user.name} mentioned you in ${teamName}`,
-            '/chat',
+            '/chat?with=team',
           ]);
         }
         if (!this.realtime.isOnline(user_id) && (mentioned || (await this.team.wants(user_id, 'team')))) {
@@ -266,7 +271,7 @@ export class FeedController {
         await this.db.run('INSERT INTO notifications (user_id, text, href) VALUES (?, ?, ?)', [
           recipient,
           `${user.name} sent you a message`,
-          '/chat',
+          `/chat?with=${user.id}`,
         ]);
         void this.push.sendToUser(recipient, {
           title: user.name,

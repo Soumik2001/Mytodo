@@ -10,7 +10,7 @@ import {
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
-import { CurrentUser, type AuthUser } from './auth/auth.guard.js';
+import { canManage, CurrentUser, type AuthUser } from './auth/auth.guard.js';
 import { Db } from './db.js';
 import { FilesService, MAX_UPLOAD_BYTES, UPLOAD_DIR } from './files.service.js';
 import { int } from './validate.js';
@@ -42,6 +42,22 @@ export class FilesController {
       [user.teamId, user.id, file.filename, name, mime, file.size],
     );
     return { id: result.insertId, name, mime, size: file.size };
+  }
+
+  /**
+   * Every file attached to a task the user can see in this team (all tasks for a manager or
+   * admin, their own for a member), newest first, for the Attachments page.
+   */
+  @Get()
+  list(@CurrentUser() user: AuthUser) {
+    return this.db.query(
+      `SELECT f.id, f.original_name AS name, f.mime_type AS mime, f.size_bytes AS size, f.created_at AS createdAt,
+              f.uploader_id AS uploaderId, t.id AS taskId, t.title AS taskTitle, t.client
+         FROM task_files tf JOIN files f ON f.id = tf.file_id JOIN tasks t ON t.id = tf.task_id
+        WHERE t.team_id = ? AND (? OR t.assignee_id = ?)
+        ORDER BY f.created_at DESC, f.id DESC LIMIT 1000`,
+      [user.teamId, canManage(user), user.id],
+    );
   }
 
   @Get(':id')

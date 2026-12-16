@@ -1,7 +1,8 @@
 "use client";
 
 import { useState } from "react";
-import { Download, File as FileIcon, FileText } from "lucide-react";
+import { Download, Eye, File as FileIcon, FileText } from "lucide-react";
+import { FileViewer, viewerKind } from "@/components/file-viewer";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { fileUrl, formatSize, type FileInfo } from "@/lib/data";
@@ -68,19 +69,12 @@ export function Attachment({ file, className }: { file: FileInfo; className?: st
     return <audio src={url} controls preload="metadata" aria-label={file.name} className={cn("max-w-full", className)} />;
   }
 
-  // PDFs open in a new tab in the browser's viewer. Other documents download: the API sends
-  // them as attachments, so the new tab closes itself and the file is saved.
+  // A document the app can show opens in the viewer; anything else downloads, because the API
+  // sends it as an attachment.
   const pdf = kind === "pdf";
-  return (
-    <a
-      href={url}
-      target="_blank"
-      rel="noreferrer"
-      className={cn(
-        "flex min-w-52 items-center gap-3 rounded-lg border bg-card p-2.5 text-card-foreground transition-colors hover:bg-muted",
-        className
-      )}
-    >
+  const viewable = viewerKind(file) !== null;
+  const card = (
+    <>
       <span
         className={cn(
           "flex size-10 shrink-0 items-center justify-center rounded-md",
@@ -95,7 +89,26 @@ export function Attachment({ file, className }: { file: FileInfo; className?: st
           {extension(file.name)}, {formatSize(file.size)}
         </span>
       </span>
-      {!pdf && <Download className="size-4 shrink-0 text-muted-foreground" />}
-    </a>
+      {viewable ? <Eye className="size-4 shrink-0 text-muted-foreground" /> : <Download className="size-4 shrink-0 text-muted-foreground" />}
+    </>
+  );
+  const cardClass = cn(
+    "flex min-w-52 items-center gap-3 rounded-lg border bg-card p-2.5 text-left text-card-foreground transition-colors hover:bg-muted",
+    className
+  );
+  if (!viewable) {
+    return (
+      <a href={url} target="_blank" rel="noreferrer" className={cardClass}>
+        {card}
+      </a>
+    );
+  }
+  return (
+    <>
+      <button type="button" onClick={() => setOpen(true)} aria-label={`Open ${file.name}`} className={cn(cardClass, "w-full")}>
+        {card}
+      </button>
+      {open && <FileViewer file={file} onClose={() => setOpen(false)} />}
+    </>
   );
 }

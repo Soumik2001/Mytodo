@@ -7,6 +7,7 @@ import {
   LayoutDashboard,
   ListChecks,
   MessageSquare,
+  Paperclip,
   Settings,
   Users,
 } from "lucide-react";
@@ -14,11 +15,12 @@ import { LogoMark } from "@/components/logo";
 import { cn } from "@/lib/utils";
 import { useStore } from "@/lib/store";
 
-const nav = [
+const nav: { label: string; short?: string; href: string; icon: typeof Settings }[] = [
   { label: "Dashboard", href: "/", icon: LayoutDashboard },
   { label: "Tasks", href: "/tasks", icon: ListChecks },
   { label: "Teams", href: "/teams", icon: Users },
   { label: "Chat", href: "/chat", icon: MessageSquare },
+  { label: "Attachments", short: "Files", href: "/attachments", icon: Paperclip },
   { label: "Reports", href: "/reports", icon: ChartColumn },
   { label: "Settings", href: "/settings", icon: Settings },
 ];
@@ -63,12 +65,12 @@ export function Sidebar() {
         </nav>
       </aside>
 
-      {/* Mobile: five destinations; Settings lives in the account menu. */}
+      {/* Mobile: six destinations; Settings lives in the account menu. */}
       <nav
         aria-label="Main"
-        className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t bg-card md:hidden"
+        className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-6 border-t bg-card md:hidden"
       >
-        {nav.slice(0, 5).map(({ label, href, icon: Icon }) => (
+        {nav.slice(0, 6).map(({ label, short, href, icon: Icon }) => (
           <Link
             key={href}
             href={href}
@@ -86,7 +88,7 @@ export function Sidebar() {
                 </span>
               )}
             </span>
-            {label}
+            {short ?? label}
           </Link>
         ))}
       </nav>

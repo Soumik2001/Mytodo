@@ -9,37 +9,41 @@ import {
 export const selectClass =
   "h-9 rounded-lg border border-input bg-card px-2.5 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50";
 
+/**
+ * A person's photo or initials. A small dot at the corner shows whether they are online (green)
+ * or offline (grey) wherever a person appears; pass showStatus={false} to leave it out.
+ */
 export function MemberAvatar({
   member,
   size = "md",
-  showStatus = false,
+  showStatus = true,
 }: {
   member: Pick<Member, "name" | "tint" | "online" | "avatar">;
   size?: "sm" | "md" | "lg";
   showStatus?: boolean;
 }) {
   return (
-    <span className="relative inline-flex shrink-0">
+    // The wrapper has the photo's exact size. Without it, a row that stretches its children made
+    // the wrapper taller than the photo, and the status dot slid down below it.
+    <span
+      className={cn(
+        "relative inline-flex shrink-0",
+        size === "sm" && "size-6",
+        size === "md" && "size-8",
+        size === "lg" && "size-10"
+      )}
+    >
       {member.avatar ? (
         // eslint-disable-next-line @next/next/no-img-element
-        <img
-          src={member.avatar}
-          alt=""
-          className={cn(
-            "rounded-full object-cover",
-            size === "sm" && "size-6",
-            size === "md" && "size-8",
-            size === "lg" && "size-10"
-          )}
-        />
+        <img src={member.avatar} alt="" className="size-full rounded-full object-cover" />
       ) : (
         <span
           aria-hidden
           className={cn(
-            "inline-flex items-center justify-center rounded-full font-semibold",
-            size === "sm" && "size-6 text-[10px]",
-            size === "md" && "size-8 text-xs",
-            size === "lg" && "size-10 text-sm",
+            "inline-flex size-full items-center justify-center rounded-full font-semibold",
+            size === "sm" && "text-[10px]",
+            size === "md" && "text-xs",
+            size === "lg" && "text-sm",
             member.tint
           )}
         >
@@ -48,9 +52,15 @@ export function MemberAvatar({
       )}
       {showStatus && (
         <span
+          role="img"
+          aria-label={member.online ? "Online" : "Offline"}
           title={member.online ? "Online" : "Offline"}
           className={cn(
-            "absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-card",
+            "absolute rounded-full ring-card",
+            // The dot is sized to the photo, so it stays readable but does not cover a small one.
+            size === "sm" && "-right-px -bottom-px size-2 ring-[1.5px]",
+            size === "md" && "-right-0.5 -bottom-0.5 size-2.5 ring-2",
+            size === "lg" && "-right-0.5 -bottom-0.5 size-3 ring-2",
             member.online ? "bg-emerald-500" : "bg-zinc-400"
           )}
         />

@@ -99,5 +99,7 @@ self.addEventListener("notificationclick", (event) => {
     );
     return;
   }
-  event.waitUntil(openApp(new URL(url || "/", self.location.origin).pathname, message));
+  // Only the path and query are kept, so a notification can never send the app to another site.
+  const target = new URL(url || "/", self.location.origin);
+  event.waitUntil(openApp(target.pathname + target.search, message));
 });

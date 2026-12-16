@@ -11,7 +11,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
       <div className="md:pl-60">
         <TopBar />
         <ErrorBanner />
-        <main className="mx-auto max-w-[1400px] px-4 pt-6 pb-24 md:px-8 md:pb-10">{children}</main>
+        <main className="mx-auto max-w-[1640px] px-4 pt-6 pb-24 md:px-8 md:pb-10">{children}</main>
       </div>
     </StoreProvider>
   );

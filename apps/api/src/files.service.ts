@@ -59,6 +59,49 @@ export class FilesService {
     return file;
   }
 
+  /**
+   * Removes every file of a team, rows and disk, before the team itself is deleted. A profile
+   * photo uploaded there is kept by moving it to another team its owner is in, when there is one.
+   */
+  async removeTeamFiles(teamId: number) {
+    await this.db.run(
+      `UPDATE files f JOIN users u ON u.avatar_file_id = f.id
+          SET f.team_id = (SELECT tm.team_id FROM team_members tm
+                            WHERE tm.user_id = u.id AND tm.removed_at IS NULL AND tm.team_id <> ?
+                            ORDER BY tm.joined_at LIMIT 1)
+        WHERE f.team_id = ?
+          AND EXISTS (SELECT 1 FROM team_members tm
+                       WHERE tm.user_id = u.id AND tm.removed_at IS NULL AND tm.team_id <> ?)`,
+      [teamId, teamId, teamId],
+    );
+    const files = await this.db.query<FileRow>(`SELECT ${COLUMNS} FROM files WHERE team_id = ?`, [teamId]);
+    await this.db.run('DELETE FROM files WHERE team_id = ?', [teamId]);
+    await Promise.all(files.map((file) => unlink(this.pathOf(file)).catch(() => {})));
+  }
+
+  /** Removes the files attached to every task of a team, rows and disk, before those tasks are deleted. */
+  async removeAllTaskFiles(teamId: number) {
+    const files = await this.db.query<FileRow>(
+      `SELECT ${COLUMNS} FROM files WHERE id IN
+         (SELECT tf.file_id FROM task_files tf JOIN tasks t ON t.id = tf.task_id WHERE t.team_id = ?)`,
+      [teamId],
+    );
+    if (!files.length) return;
+    await this.db.run('DELETE FROM files WHERE id IN (?)', [files.map((f) => f.id)]);
+    await Promise.all(files.map((file) => unlink(this.pathOf(file)).catch(() => {})));
+  }
+
+  /** Removes the files attached to a task, rows and disk, before the task itself is deleted. */
+  async removeTaskFiles(taskId: number) {
+    const files = await this.db.query<FileRow>(
+      `SELECT ${COLUMNS} FROM files WHERE id IN (SELECT file_id FROM task_files WHERE task_id = ?)`,
+      [taskId],
+    );
+    if (!files.length) return;
+    await this.db.run('DELETE FROM files WHERE id IN (?)', [files.map((f) => f.id)]);
+    await Promise.all(files.map((file) => unlink(this.pathOf(file)).catch(() => {})));
+  }
+
   async remove(file: FileRow) {
     await this.db.run('DELETE FROM files WHERE id = ?', [file.id]);
     await unlink(this.pathOf(file)).catch(() => {}); // already gone is fine

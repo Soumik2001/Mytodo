@@ -9,7 +9,7 @@ import { toast } from "sonner";
 import { api, ApiError, uploadFile } from "@/lib/api";
 import { MessageToast } from "@/components/message-toast";
 import { disablePush, notifyInBackground } from "@/lib/push";
-import {
+import { ARCHIVE_DAYS,
   apiOrigin,
   dateInDays,
   daysUntil,
@@ -42,6 +42,8 @@ type Data = {
   members: Member[];
   activity: Activity[];
   notices: Notice[];
+  /** The team's client list, which managers keep. */
+  clientList: { id: number; name: string }[];
   messages: Record<string, Message[]>;
   /** Unread messages per conversation ("team" or a member id), and the total. */
   unread: Record<string, number>;
@@ -61,6 +63,15 @@ type Store = Data & {
   /** Set by a dashboard tile just before going to the board, which highlights that group once. */
   taskFocus: TaskFocus | null;
   setTaskFocus: (focus: TaskFocus | null) => void;
+  /** One task to scroll to and highlight for a moment, set by opening a notification. */
+  taskSpot: number | null;
+  setTaskSpot: (id: number | null) => void;
+  /**
+   * Goes where a notification points: "/tasks?task=12" opens the board on that task,
+   * "/chat?with=5" (or "with=team") opens that conversation.
+   */
+  openLink: (href: string) => void;
+  markNoticeRead: (id: number) => void;
   activeChat: ChatKey;
   setActiveChat: (chat: ChatKey) => void;
   moveTask: (id: number, stageId: number) => void;
@@ -69,7 +80,12 @@ type Store = Data & {
   sendBackStage: Stage | undefined;
   addTask: (task: NewTask, files: File[]) => void;
   updateTask: (id: number, changes: Partial<NewTask>) => void;
-  deleteTask: (id: number) => void;
+  /** Deletes every task of the team being looked at. */
+  deleteAllTasks: () => void;
+  /** Sends the assigned member a notification about the task and when it is due. */
+  remindTask: (id: number, name: string) => void;
+  /** `done` replaces the usual "Task deleted" message. */
+  deleteTask: (id: number, done?: string) => void;
   addComment: (taskId: number, body: string) => Promise<void>;
   attachToTask: (taskId: number, files: File[]) => void;
   detachFromTask: (taskId: number, fileId: number) => void;
@@ -81,6 +97,10 @@ type Store = Data & {
   inviteMember: (name: string, email: string, jobTitle: string, role: Role) => Promise<{ id: number; existing?: boolean; defaultPassword?: string } | null>;
   setRole: (memberId: number, role: Role) => void;
   renameTeam: (name: string) => void;
+  /** Deletes the team being looked at. `name` must be its name, typed by the user to confirm. */
+  deleteTeam: (name: string) => Promise<void>;
+  addClient: (name: string) => void;
+  deleteClient: (id: number, name: string) => void;
   /** `replyTo` is the id of the message being answered. */
   sendMessage: (chat: ChatKey, text: string, file?: File, replyTo?: number) => Promise<void>;
   /** Sends a GIF picked from search: the API stores a copy, which then goes out like any file. */
@@ -99,7 +119,7 @@ type Store = Data & {
 };
 
 /** What a manager fills in for a task. `due` is days from today. */
-export type NewTask = Pick<Task, "title" | "description" | "client" | "priority" | "assignee" | "due">;
+export type NewTask = Pick<Task, "title" | "description" | "client" | "priority" | "assignee" | "due" | "dueTime" | "links">;
 /** A stage as the workflow editor sends it: no id means a new stage. */
 export type StageInput = Pick<Stage, "name" | "color" | "kind"> & { id?: number };
 
@@ -126,7 +146,10 @@ type ApiTask = {
   priority: Priority;
   assignee: number;
   dueDate: string;
+  dueTime: string | null;
+  links: string[] | null;
   submittedAt: string | null;
+  archivedAt: string | null;
   files: TaskFile[];
   comments: { id: number; userId: number; body: string; createdAt: string }[];
 };
@@ -172,7 +195,7 @@ async function load(): Promise<Data> {
     avatar: apiMe.avatarFileId ? fileUrl(apiMe.avatarFileId) : undefined,
     canManage: apiMe.role !== "member",
   };
-  const [stages, tasks, team, activity, notices, messages, read] = await Promise.all([
+  const [stages, tasks, team, activity, notices, messages, read, clientList] = await Promise.all([
     api<Stage[]>("/team/stages"),
     api<ApiTask[]>("/tasks"),
     api<ApiMember[]>("/members"),
@@ -180,6 +203,7 @@ async function load(): Promise<Data> {
     api<ApiNotice[]>("/notifications"),
     api<ApiMessage[]>("/messages"),
     api<{ floor: number; reads: Record<string, number> }>("/messages/reads"),
+    api<{ id: number; name: string }[]>("/clients"),
   ]);
 
   const threads: Record<string, Message[]> = {};
@@ -220,6 +244,11 @@ async function load(): Promise<Data> {
       priority: t.priority,
       assignee: t.assignee,
       due: daysUntil(t.dueDate),
+      dueTime: t.dueTime ?? undefined,
+      links: t.links ?? [],
+      deleteIn: t.archivedAt
+        ? Math.max(0, ARCHIVE_DAYS - Math.floor((Date.now() - new Date(t.archivedAt).getTime()) / 86_400_000))
+        : undefined,
       waiting: t.submittedAt
         ? Math.floor((Date.now() - new Date(t.submittedAt).getTime()) / 3_600_000)
         : undefined,
@@ -264,6 +293,7 @@ async function load(): Promise<Data> {
       read: !!n.isRead,
       when: timeAgo(n.createdAt),
     })),
+    clientList,
     messages: threads,
     unread,
     totalUnread: Object.values(unread).reduce((a, b) => a + b, 0),
@@ -294,6 +324,18 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [query, setQuery] = useState("");
   const [activeChat, setActiveChat] = useState<ChatKey>("team");
   const [taskFocus, setTaskFocus] = useState<TaskFocus | null>(null);
+  const [taskSpot, setTaskSpot] = useState<number | null>(null);
+  const openLink = useCallback(
+    (href: string) => {
+      const url = new URL(href, location.origin);
+      const task = url.searchParams.get("task");
+      const chat = url.searchParams.get("with");
+      if (task) setTaskSpot(Number(task));
+      if (chat) setActiveChat(chat === "team" ? "team" : Number(chat));
+      router.push(url.pathname);
+    },
+    [router]
+  );
 
   const refresh = useCallback(async () => {
     try {
@@ -344,8 +386,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           await refresh();
         }
         setActiveChat(message.chat);
+        router.push(url);
+      } else {
+        openLink(url);
       }
-      router.push(url);
     };
     const fromHash = /^#chat=(\d+):(team|\d+)$/.exec(location.hash);
     if (fromHash) {
@@ -358,7 +402,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     };
     navigator.serviceWorker.addEventListener("message", onMessage);
     return () => navigator.serviceWorker.removeEventListener("message", onMessage);
-  }, [myTeam, refresh, router]);
+  }, [myTeam, refresh, router, openLink]);
 
   // The unread count goes in the browser tab title, so it shows while another tab is in front.
   const totalUnread = data?.totalUnread ?? 0;
@@ -382,7 +426,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     socket.on("notify", async (n: { text: string; href: string }) => {
       refresh();
       if (await notifyInBackground({ title: "Mytodo", body: n.text, url: n.href })) return;
-      toast(n.text, { action: { label: "Open", onClick: () => router.push(n.href) } });
+      toast(n.text, { action: { label: "Open", onClick: () => openLink(n.href) } });
     });
     socket.on("message", async (m: MessageEvent) => {
       setTyping(null);
@@ -445,7 +489,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       socket.disconnect();
       liveSocket = null;
     };
-  }, [myId, myTeamId, refresh, router]);
+  }, [myId, myTeamId, refresh, router, openLink]);
 
   const store = useMemo<Store | null>(() => {
     if (!data) return null;
@@ -475,7 +519,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
     return {
       ...data,
-      clients: [...new Set(["Internal", ...data.tasks.map((t) => t.client).filter(Boolean)])],
+      // Names to choose from for a task: the team's list.
+      clients: data.clientList.map((c) => c.name),
       error,
       reload: refresh,
       typing,
@@ -484,6 +529,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       setQuery,
       taskFocus,
       setTaskFocus,
+      taskSpot,
+      setTaskSpot,
+      openLink,
+      markNoticeRead(id) {
+        change("/notifications/read", "POST", { id });
+      },
       activeChat,
       setActiveChat,
       moveTask(id, stageId) {
@@ -491,18 +542,30 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         const stage = data.stages.find((s) => s.id === stageId);
         if (!task || !stage || task.stageId === stageId) return;
         // Show the move at once; the reload confirms or reverts it.
-        setData({ ...data, tasks: data.tasks.map((t) => (t.id === id ? { ...t, stageId, kind: stage.kind } : t)) });
+        setData({ ...data, tasks: data.tasks.map((t) => (t.id === id ? { ...t, stageId, kind: stage.kind, deleteIn: stage.kind === "archived" ? ARCHIVE_DAYS : undefined } : t)) });
         change(`/tasks/${id}`, "PATCH", { stageId }, `“${task.title}” moved to ${stage.name}`);
       },
-      approveStage: data.stages.find((s) => s.kind === "done"),
+      // Approving moves a task to the stage that follows review on the board (on the default
+      // board, "Submitted to Client"). A board with nothing after review falls back to a finished stage.
+      approveStage:
+        data.stages.find((s) => s.position > (data.stages.find((r) => r.kind === "review")?.position ?? Infinity)) ??
+        data.stages.find((s) => s.kind === "done"),
       sendBackStage:
         data.stages.find((s) => s.kind === "active" && s.position > (data.stages.find((r) => r.kind === "review")?.position ?? -1)) ??
         data.stages.find((s) => s.kind === "active"),
       updateTask(id, { due, ...changes }) {
-        change(`/tasks/${id}`, "PATCH", { ...changes, ...(due === undefined ? {} : { dueDate: dateInDays(due) }) }, "Task saved");
+        change(`/tasks/${id}`, "PATCH", { ...changes, ...(due === undefined ? {} : { dueDate: dateInDays(due) }) },
+          "Task saved"
+        );
       },
-      deleteTask(id) {
-        change(`/tasks/${id}`, "DELETE", undefined, "Task deleted");
+      deleteAllTasks() {
+        change("/tasks", "DELETE", { confirm: "delete all tasks" }, "All tasks deleted");
+      },
+      remindTask(id, name) {
+        change(`/tasks/${id}/remind`, "POST", undefined, `Reminder sent to ${name}`);
+      },
+      deleteTask(id, done = "Task deleted") {
+        change(`/tasks/${id}`, "DELETE", undefined, done);
       },
       async addComment(taskId, body) {
         await change(`/tasks/${taskId}/comments`, "POST", { body });
@@ -537,6 +600,23 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         } catch (e) {
           toast.error(e instanceof Error ? e.message : "Could not switch team");
         }
+      },
+      async deleteTeam(name) {
+        try {
+          await api("/team", { method: "DELETE", body: { name } });
+          setActiveChat("team");
+          await refresh();
+          toast.success(`${name} was deleted`);
+          router.push("/");
+        } catch (e) {
+          toast.error(e instanceof Error ? e.message : "Could not delete the team");
+        }
+      },
+      addClient(name) {
+        change("/clients", "POST", { name }, `${name} added to the client list`);
+      },
+      deleteClient(id, name) {
+        change(`/clients/${id}`, "DELETE", undefined, `${name} removed from the client list`);
       },
       async createTeam(name) {
         try {
@@ -671,7 +751,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         router.replace("/login");
       },
     };
-  }, [data, error, typing, query, taskFocus, activeChat, refresh, router]);
+  }, [data, error, typing, query, taskFocus, taskSpot, openLink, activeChat, refresh, router]);
 
   if (!store) {
     return (

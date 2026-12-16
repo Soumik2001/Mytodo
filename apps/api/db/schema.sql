@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS team_stages (
   team_id  INT UNSIGNED NOT NULL,
   name     VARCHAR(60) NOT NULL,
   color    VARCHAR(20) NOT NULL DEFAULT 'slate',
-  kind     ENUM('todo', 'active', 'review', 'done', 'hold') NOT NULL,
+  kind     ENUM('todo', 'active', 'review', 'done', 'hold', 'archived') NOT NULL,
   position INT NOT NULL,
   FOREIGN KEY (team_id) REFERENCES teams(id) ON DELETE CASCADE,
   INDEX idx_stages_team (team_id, position)
@@ -138,6 +138,17 @@ CREATE TABLE IF NOT EXISTS notifications (
 
 -- Uploaded files (chat attachments, task attachments, profile photos). The bytes live on disk
 -- in UPLOAD_DIR under stored_name; the original name is only ever used as a download label.
+-- The clients a team files its tasks under. tasks.client holds the name as text, so removing a
+-- client here only takes it off the list offered for new tasks.
+CREATE TABLE IF NOT EXISTS clients (
+  id         INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  team_id    INT UNSIGNED NOT NULL,
+  name       VARCHAR(120) NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uq_client (team_id, name),
+  FOREIGN KEY (team_id) REFERENCES teams(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS files (
   id            INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   team_id       INT UNSIGNED NOT NULL,
@@ -159,6 +170,8 @@ CREATE TABLE IF NOT EXISTS task_files (
   FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
+-- tasks.due_time, tasks.links (a JSON list of web addresses),
+-- tasks.archived_at (when a task entered an archived stage; it is deleted 15 days later),
 -- messages.file_id, messages.reply_to_id, messages.mentions, messages.edited_at, messages.deleted_at and users.avatar_file_id are added by db/setup.mjs (addColumnIfMissing),
 -- so an existing database gains them without losing data.
 

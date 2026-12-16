@@ -20,7 +20,7 @@ const db = await mysql.createConnection({
 });
 
 const tables = [
-  'task_comments', 'team_stages', 'chat_reads', 'password_resets', 'push_subscriptions', 'task_files', 'files', 'notifications', 'messages', 'activity', 'task_status_history',
+  'task_comments', 'clients', 'team_stages', 'chat_reads', 'password_resets', 'push_subscriptions', 'task_files', 'files', 'notifications', 'messages', 'activity', 'task_status_history',
   'tasks', 'team_members', 'teams', 'sessions', 'users',
 ];
 if (process.argv.includes('--reset')) {
@@ -29,7 +29,13 @@ if (process.argv.includes('--reset')) {
   console.log('Dropped existing tables. Files already in the uploads folder are not deleted.');
 }
 
+const [[hadClients]] = await db.query("SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'clients'");
 await db.query(readFileSync(join(import.meta.dirname, 'schema.sql'), 'utf8'));
+// The client list was added later. The first time, it starts with the client names already on tasks.
+if (!hadClients.n) {
+  const [seeded] = await db.query("INSERT IGNORE INTO clients (team_id, name) SELECT DISTINCT team_id, client FROM tasks WHERE client <> ''");
+  if (seeded.affectedRows) console.log(`Started the client list with ${seeded.affectedRows} names taken from existing tasks.`);
+}
 // Columns added after the first version. Safe to run on a database that already has data.
 async function addColumnIfMissing(table, column, definition) {
   const [found] = await db.query(
@@ -85,10 +91,11 @@ const DEFAULT_STAGES = [
   ['Work Assigned', 'slate', 'todo', 'assigned'],
   ['In Progress', 'sky', 'active', 'progress'],
   ['In Review', 'violet', 'review', 'review'],
+  ['Submitted to Client', 'teal', 'hold', 'submitted'],
   ['Revision', 'orange', 'active', 'revision'],
-  ['Completed', 'emerald', 'done', 'completed'],
-  ['Submitted to Client', 'teal', 'done', 'submitted'],
   ['On Hold', 'zinc', 'hold', 'hold'],
+  ['Completed', 'emerald', 'done', 'completed'],
+  ['Archived', 'rose', 'archived', 'archived'],
 ];
 /** Gives a team the default stages and returns their ids by old status name. */
 async function createDefaultStages(teamId) {
@@ -125,6 +132,42 @@ if (oldStatus.length > 0) {
   console.log('Moved every task from the fixed status list to its team\'s own stages.');
 }
 
+// Every team's client list has the default client, "Internal" (DEFAULT_CLIENT in src/stages.ts),
+// which cannot be removed. Any team without it gets it here.
+{
+  const [added] = await db.query("INSERT IGNORE INTO clients (team_id, name) SELECT id, 'Internal' FROM teams");
+  if (added.affectedRows) console.log(`Added the default client "Internal" to ${added.affectedRows} teams.`);
+}
+
+// The archive was added later, together with a new order for the last stages. A team that has no
+// archive stage yet gets one at the end, and if its board is still exactly the old default one,
+// its stages are put in the new default order. A board the team has changed is left as it is.
+await db.query("ALTER TABLE team_stages MODIFY kind ENUM('todo', 'active', 'review', 'done', 'hold', 'archived') NOT NULL");
+await addColumnIfMissing('tasks', 'archived_at', 'DATETIME NULL');
+// A task can be due at a time of day, and can carry web links (a JSON list of addresses).
+await addColumnIfMissing('tasks', 'due_time', 'TIME NULL');
+await addColumnIfMissing('tasks', 'links', 'JSON NULL');
+{
+  const OLD_ORDER = ['Work Assigned', 'In Progress', 'In Review', 'Revision', 'Completed', 'Submitted to Client', 'On Hold'];
+  const [teams] = await db.query(
+    `SELECT t.id, t.name FROM teams t
+      WHERE EXISTS (SELECT 1 FROM team_stages s WHERE s.team_id = t.id)
+        AND NOT EXISTS (SELECT 1 FROM team_stages s WHERE s.team_id = t.id AND s.kind = 'archived')`,
+  );
+  for (const team of teams) {
+    const [stages] = await db.query('SELECT id, name FROM team_stages WHERE team_id = ? ORDER BY position, id', [team.id]);
+    if (stages.map((s) => s.name).join('|') === OLD_ORDER.join('|')) {
+      const wanted = DEFAULT_STAGES.filter(([, , kind]) => kind !== 'archived');
+      for (const [position, [name, , kind]] of wanted.entries()) {
+        await db.query('UPDATE team_stages SET position = ?, kind = ? WHERE team_id = ? AND name = ?', [position, kind, team.id, name]);
+      }
+      console.log(`${team.name}: board stages put in the new order.`);
+    }
+    await db.query("INSERT INTO team_stages (team_id, name, color, kind, position) VALUES (?, 'Archived', 'rose', 'archived', ?)", [team.id, stages.length]);
+    console.log(`${team.name}: added the Archived stage.`);
+  }
+}
+
 // Read positions in chat used to be keyed by "team" or a user id. With several teams they are
 // keyed by team as well: "t<team id>:team" or "t<team id>:<user id>".
 await db.query(
@@ -141,6 +184,7 @@ await addColumnIfMissing('users', 'avatar_file_id', 'INT UNSIGNED NULL, ADD FORE
 // They are (re)checked here because a database first created on a MyISAM default has none of them.
 const FOREIGN_KEYS = [
   ['sessions', 'user_id', 'users', 'CASCADE'],
+  ['clients', 'team_id', 'teams', 'CASCADE'],
   ['messages', 'reply_to_id', 'messages', 'SET NULL'],
   ['teams', 'created_by', 'users', 'RESTRICT'],
   ['team_members', 'team_id', 'teams', 'CASCADE'],

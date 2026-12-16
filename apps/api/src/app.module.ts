@@ -14,16 +14,19 @@ import { PushService } from './push.service.js';
 import { RealtimeGateway } from './realtime.gateway.js';
 import { TasksController } from './tasks.controller.js';
 import { TeamController } from './team.controller.js';
+import { ArchiveService } from './archive.service.js';
+import { ClientsController } from './clients.controller.js';
 import { TeamService } from './team.service.js';
 
 @Module({
-  controllers: [AuthController, SecurityController, TasksController, MembersController, FeedController, FilesController, GifsController, PushController, TeamController],
+  controllers: [AuthController, SecurityController, TasksController, MembersController, FeedController, FilesController, GifsController, PushController, TeamController, ClientsController],
   providers: [
     Db,
     FilesService,
     PushService,
     RealtimeGateway,
     TeamService,
+    ArchiveService,
     // Every route needs a signed-in user unless it is marked @Public().
     { provide: APP_GUARD, useClass: AuthGuard },
   ],

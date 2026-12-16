@@ -14,14 +14,14 @@ import {
 import { canManage, CurrentUser, requireManager, type AuthUser } from './auth/auth.guard.js';
 import { Db } from './db.js';
 import { FilesService } from './files.service.js';
-import { memberMayMove, type StageKind } from './stages.js';
+import { DEFAULT_CLIENT, memberMayMove, type StageKind } from './stages.js';
 import { TeamService } from './team.service.js';
 import { int, oneOf, text } from './validate.js';
 
 const PRIORITIES = ['urgent', 'high', 'medium', 'low'] as const;
 
 const TASK_COLUMNS = `t.id, t.title, COALESCE(t.description, '') AS description, t.client, t.stage_id AS stageId,
-  t.priority, t.assignee_id AS assignee, t.due_date AS dueDate, t.submitted_at AS submittedAt`;
+  t.priority, t.assignee_id AS assignee, t.due_date AS dueDate, TIME_FORMAT(t.due_time, '%H:%i') AS dueTime, t.links, t.submitted_at AS submittedAt, t.archived_at AS archivedAt`;
 
 type TaskRow = {
   id: number;
@@ -39,6 +39,35 @@ function dueDate(value: unknown) {
     throw new BadRequestException('Due date must look like 2026-12-31');
   }
   return date;
+}
+
+/** The time of day a task is due, "17:30", or null when only the day matters. */
+function dueTime(value: unknown) {
+  if (value == null || value === '') return null;
+  if (typeof value !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) {
+    throw new BadRequestException('Due time must look like 17:30');
+  }
+  return value;
+}
+
+/** Up to 10 web links (Google Docs, Sheets and so on). Only http and https addresses are kept. */
+function links(value: unknown) {
+  if (value == null) return null;
+  if (!Array.isArray(value) || value.length > 10) throw new BadRequestException('A task can have up to 10 links');
+  const clean = value.map((link) => {
+    const url = text(link, 'Link', 2000);
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw new BadRequestException('Each link must be a full web address, starting with https://');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new BadRequestException('Each link must be a full web address, starting with https://');
+    }
+    return url;
+  });
+  return clean.length ? JSON.stringify([...new Set(clean)]) : null;
 }
 
 @Controller('tasks')
@@ -70,7 +99,7 @@ export class TasksController {
     const others = new Set([task.assigneeId, task.createdBy]);
     others.delete(user.id);
     for (const id of others) {
-      if (await this.team.activeMember(user.teamId, id)) await this.team.notify(id, 'tasks', message, '/tasks');
+      if (await this.team.activeMember(user.teamId, id)) await this.team.notify(id, 'tasks', message, `/tasks?task=${task.id}`);
     }
   }
 
@@ -107,10 +136,12 @@ export class TasksController {
     requireManager(user);
     const title = text(body.title, 'Title', 200);
     const description = text(body.description, 'Description', 10_000, false);
-    const client = text(body.client, 'Client', 120, false);
+    const client = text(body.client, 'Client', 120, false) || DEFAULT_CLIENT;
     const priority = oneOf(body.priority, 'Priority', PRIORITIES);
     const assignee = int(body.assignee, 'Assignee');
     const due = dueDate(body.dueDate);
+    const time = dueTime(body.dueTime);
+    const taskLinks = links(body.links);
 
     // Attachments are files the manager uploaded through POST /files just before creating the task.
     const fileIds = Array.isArray(body.fileIds) ? body.fileIds.slice(0, 10) : [];
@@ -123,9 +154,9 @@ export class TasksController {
     if (!first) throw new BadRequestException('This team has no "not started" stage. Add one in the workflow settings.');
 
     const result = await this.db.run(
-      `INSERT INTO tasks (team_id, title, description, client, priority, assignee_id, created_by, due_date, stage_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [user.teamId, title, description || null, client, priority, assignee, user.id, due, first.id],
+      `INSERT INTO tasks (team_id, title, description, client, priority, assignee_id, created_by, due_date, due_time, links, stage_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [user.teamId, title, description || null, client, priority, assignee, user.id, due, time, taskLinks, first.id],
     );
     await this.db.run('INSERT INTO task_status_history (task_id, to_status, changed_by) VALUES (?, ?, ?)', [
       result.insertId,
@@ -138,7 +169,7 @@ export class TasksController {
       ]);
     }
     await this.team.logActivity(user.teamId, user.id, `assigned “${title}” to ${member.name}`, result.insertId);
-    if (assignee !== user.id) await this.team.notify(assignee, 'tasks', `${user.name} assigned you “${title}”`, '/tasks');
+    if (assignee !== user.id) await this.team.notify(assignee, 'tasks', `${user.name} assigned you “${title}”`, `/tasks?task=${result.insertId}`);
     return { id: result.insertId };
   }
 
@@ -149,7 +180,7 @@ export class TasksController {
   @Patch(':id')
   async update(@CurrentUser() user: AuthUser, @Param('id') idParam: string, @Body() body: Record<string, unknown>) {
     const task = await this.find(idParam, user);
-    const editing = ['title', 'description', 'client', 'priority', 'assignee', 'dueDate'].filter((k) => k in body);
+    const editing = ['title', 'description', 'client', 'priority', 'assignee', 'dueDate', 'dueTime', 'links'].filter((k) => k in body);
 
     if (editing.length) {
       requireManager(user);
@@ -157,9 +188,11 @@ export class TasksController {
       const values: unknown[] = [];
       if ('title' in body) (set.push('title = ?'), values.push(text(body.title, 'Title', 200)));
       if ('description' in body) (set.push('description = ?'), values.push(text(body.description, 'Description', 10_000, false) || null));
-      if ('client' in body) (set.push('client = ?'), values.push(text(body.client, 'Client', 120, false)));
+      if ('client' in body) (set.push('client = ?'), values.push(text(body.client, 'Client', 120, false) || DEFAULT_CLIENT));
       if ('priority' in body) (set.push('priority = ?'), values.push(oneOf(body.priority, 'Priority', PRIORITIES)));
       if ('dueDate' in body) (set.push('due_date = ?'), values.push(dueDate(body.dueDate)));
+      if ('dueTime' in body) (set.push('due_time = ?'), values.push(dueTime(body.dueTime)));
+      if ('links' in body) (set.push('links = ?'), values.push(links(body.links)));
       let newAssignee: { id: number; name: string } | null = null;
       if ('assignee' in body) {
         const id = int(body.assignee, 'Assignee');
@@ -173,7 +206,7 @@ export class TasksController {
       const title = 'title' in body ? String(values[0]) : task.title;
       if (newAssignee) {
         await this.team.logActivity(user.teamId, user.id, `reassigned “${title}” to ${newAssignee.name}`, task.id);
-        if (newAssignee.id !== user.id) await this.team.notify(newAssignee.id, 'tasks', `${user.name} assigned you “${title}”`, '/tasks');
+        if (newAssignee.id !== user.id) await this.team.notify(newAssignee.id, 'tasks', `${user.name} assigned you “${title}”`, `/tasks?task=${task.id}`);
       } else {
         await this.team.logActivity(user.teamId, user.id, `edited “${title}”`, task.id);
         await this.notifyOthers(task, user, `${user.name} edited “${title}”`);
@@ -189,7 +222,9 @@ export class TasksController {
           throw new ForbiddenException('Only a manager can make this move');
         }
         await this.db.run(
-          `UPDATE tasks SET stage_id = ?, submitted_at = ${stage.kind === 'review' ? 'NOW()' : 'NULL'} WHERE id = ?`,
+          // archived_at starts the countdown to deletion (see ArchiveService); moving out again stops it.
+          `UPDATE tasks SET stage_id = ?, submitted_at = ${stage.kind === 'review' ? 'NOW()' : 'NULL'},
+                  archived_at = ${stage.kind === 'archived' ? 'NOW()' : 'NULL'} WHERE id = ?`,
           [stage.id, task.id],
         );
         await this.db.run(
@@ -198,13 +233,29 @@ export class TasksController {
         );
         await this.team.logActivity(user.teamId, user.id, `moved “${task.title}” to ${stage.name}`, task.id);
         if (stage.kind === 'review') {
-          await this.team.notifyManagers(user.teamId, user.id, `${user.name} submitted “${task.title}” for review`, '/');
+          await this.team.notifyManagers(user.teamId, user.id, `${user.name} submitted “${task.title}” for review`, `/tasks?task=${task.id}`);
         } else if (task.assigneeId !== user.id && (await this.team.activeMember(user.teamId, task.assigneeId))) {
-          await this.team.notify(task.assigneeId, 'tasks', `“${task.title}” was moved to ${stage.name}`, '/tasks');
+          await this.team.notify(task.assigneeId, 'tasks', `“${task.title}” was moved to ${stage.name}`, `/tasks?task=${task.id}`);
         }
       }
     }
     return { ok: true };
+  }
+
+  /**
+   * Deletes every task of the team being looked at, with comments, history and files.
+   * Managers and admins only. The body must say { confirm: "delete all tasks" }, so it cannot
+   * happen through a stray request.
+   */
+  @Delete()
+  async removeAll(@CurrentUser() user: AuthUser, @Body() body: Record<string, unknown>) {
+    requireManager(user);
+    if (body?.confirm !== 'delete all tasks') throw new BadRequestException('Confirm that every task should be deleted');
+    const [{ n }] = await this.db.query<{ n: number }>('SELECT COUNT(*) AS n FROM tasks WHERE team_id = ?', [user.teamId]);
+    await this.files.removeAllTaskFiles(user.teamId);
+    await this.db.run('DELETE FROM tasks WHERE team_id = ?', [user.teamId]); // comments, history and file links go with them
+    await this.team.logActivity(user.teamId, user.id, `deleted all ${n} tasks`);
+    return { deleted: n };
   }
 
   @Delete(':id')
@@ -218,6 +269,33 @@ export class TasksController {
       if (file) await this.files.remove(file);
     }
     await this.team.logActivity(user.teamId, user.id, `deleted “${task.title}”`);
+    return { ok: true };
+  }
+
+  /** A manager or admin nudges the assigned member about a task: a notification that says when it is due. */
+  @Post(':id/remind')
+  @HttpCode(200)
+  async remind(@CurrentUser() user: AuthUser, @Param('id') idParam: string) {
+    requireManager(user);
+    const task = await this.find(idParam, user);
+    if (task.assigneeId === user.id) throw new BadRequestException('This task is assigned to you');
+    if (!(await this.team.activeMember(user.teamId, task.assigneeId))) {
+      throw new BadRequestException('The person this task is assigned to is no longer in the team');
+    }
+    const [{ days }] = await this.db.query<{ days: number }>(
+      'SELECT DATEDIFF(due_date, CURDATE()) AS days FROM tasks WHERE id = ?',
+      [task.id],
+    );
+    const when =
+      days < 0
+        ? `is ${-days} ${days === -1 ? 'day' : 'days'} overdue`
+        : days === 0
+          ? 'is due today'
+          : days === 1
+            ? 'is due tomorrow'
+            : `is due in ${days} days`;
+    await this.team.notify(task.assigneeId, 'tasks', `Reminder from ${user.name}: “${task.title}” ${when}`, `/tasks?task=${task.id}`);
+    await this.team.logActivity(user.teamId, user.id, `sent a reminder about “${task.title}”`, task.id);
     return { ok: true };
   }
 

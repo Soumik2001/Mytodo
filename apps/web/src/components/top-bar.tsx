@@ -22,8 +22,23 @@ import { useStore } from "@/lib/store";
 export function TopBar() {
   const router = useRouter();
   const pathname = usePathname();
-  const { query, setQuery, notices, markNoticesRead, me, signOut } = useStore();
+  const { query, setQuery, notices, markNoticesRead, markNoticeRead, openLink, tasks, everyone, me, signOut } = useStore();
   const unread = notices.filter((n) => !n.read).length;
+
+  // Opens what a notification is about. Notifications from before they carried a task or chat
+  // are matched by the task title in quotes, or by the sender's name.
+  function openNotice(n: (typeof notices)[number]) {
+    if (!n.read) markNoticeRead(n.id);
+    let href = n.href;
+    if (!href.includes("?")) {
+      const title = /“([^”]+)”/.exec(n.text)?.[1];
+      const task = title ? tasks.find((t) => t.title === title) : undefined;
+      const sender = href === "/chat" ? everyone.find((m) => n.text.startsWith(`${m.name} `)) : undefined;
+      if (task) href = `/tasks?task=${task.id}`;
+      else if (sender) href = `/chat?with=${sender.id}`;
+    }
+    openLink(href);
+  }
 
   return (
     <header className="sticky top-0 z-30 flex h-14 items-center gap-2 border-b bg-background/85 px-4 backdrop-blur md:px-8">
@@ -70,30 +85,30 @@ export function TopBar() {
               </span>
             )}
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-80">
-            <DropdownMenuGroup>
-              <DropdownMenuLabel>Notifications</DropdownMenuLabel>
+          {/* The heading and "Mark all as read" stay put; only the list between them scrolls. */}
+          <DropdownMenuContent align="end" className="flex max-h-none w-80 flex-col overflow-hidden p-0">
+            <div className="flex items-center justify-between border-b px-3 py-2.5">
+              <span className="font-semibold">Notifications</span>
+              {unread > 0 && <span className="text-xs text-muted-foreground">{unread} unread</span>}
+            </div>
+            {/* About six notifications tall; older ones are reached by scrolling. */}
+            <DropdownMenuGroup className="max-h-[26rem] overflow-y-auto overscroll-contain p-1">
+              {notices.length === 0 && <p className="px-3 py-6 text-center text-muted-foreground">Nothing yet.</p>}
               {notices.map((n) => (
-                <DropdownMenuItem
-                  key={n.id}
-                  onClick={() => router.push(n.href)}
-                  className="items-start gap-2 py-2"
-                >
-                  <span
-                    aria-hidden
-                    className={cn("mt-1.5 size-2 shrink-0 rounded-full", !n.read && "bg-primary")}
-                  />
-                  <span>
-                    <span className={cn("block", !n.read && "font-medium")}>{n.text}</span>
+                <DropdownMenuItem key={n.id} onClick={() => openNotice(n)} className="items-start gap-2 py-2">
+                  <span aria-hidden className={cn("mt-1.5 size-2 shrink-0 rounded-full", !n.read && "bg-primary")} />
+                  <span className="min-w-0">
+                    <span className={cn("line-clamp-2 [overflow-wrap:anywhere]", !n.read && "font-medium")}>{n.text}</span>
                     <span className="block text-xs text-muted-foreground">{n.when}</span>
                   </span>
                 </DropdownMenuItem>
               ))}
             </DropdownMenuGroup>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem disabled={unread === 0} onClick={markNoticesRead}>
-              Mark all as read
-            </DropdownMenuItem>
+            <div className="border-t p-1">
+              <DropdownMenuItem disabled={unread === 0} onClick={markNoticesRead} className="justify-center font-medium">
+                Mark all as read
+              </DropdownMenuItem>
+            </div>
           </DropdownMenuContent>
         </DropdownMenu>
 

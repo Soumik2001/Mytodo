@@ -3,7 +3,7 @@ import { Db } from './db.js';
 import { normalizePrefs, type NotifyKind } from './notify-prefs.js';
 import { PushService } from './push.service.js';
 import { RealtimeGateway } from './realtime.gateway.js';
-import { DEFAULT_STAGES, type Stage } from './stages.js';
+import { DEFAULT_CLIENT, DEFAULT_STAGES, type Stage } from './stages.js';
 
 /** Writes that several controllers share: the activity feed and notifications. Each one also tells connected browsers. */
 @Injectable()
@@ -56,6 +56,11 @@ export class TeamService {
     return this.db.query<Stage>('SELECT id, name, color, kind, position FROM team_stages WHERE team_id = ? ORDER BY position, id', [
       teamId,
     ]);
+  }
+
+  /** A new team's client list starts with the default client. */
+  async createDefaultClient(teamId: number) {
+    await this.db.run('INSERT IGNORE INTO clients (team_id, name) VALUES (?, ?)', [teamId, DEFAULT_CLIENT]);
   }
 
   async createDefaultStages(teamId: number) {

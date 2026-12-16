@@ -3,15 +3,21 @@
 export type Priority = "urgent" | "high" | "medium" | "low";
 // A team's board is a list of stages the team defines itself. The app only needs each stage's
 // kind. Must match apps/api/src/stages.ts.
-export type StageKind = "todo" | "active" | "review" | "done" | "hold";
+export type StageKind = "todo" | "active" | "review" | "done" | "hold" | "archived";
+/** A task in an archive stage is deleted this many days after it got there. Must match the API. */
+export const ARCHIVE_DAYS = 15;
 export type Stage = { id: number; name: string; color: string; kind: StageKind; position: number };
+
+/** The client a new task starts on when the team's list has it. Must match the API. */
+export const DEFAULT_CLIENT = "Internal";
 
 export const kindLabels: Record<StageKind, string> = {
   todo: "Not started",
   active: "Being worked on",
   review: "Waiting for review",
   done: "Finished",
-  hold: "On hold",
+  hold: "On hold or waiting",
+  archived: `Archive (deleted after ${ARCHIVE_DAYS} days)`,
 };
 
 /** Colour names a stage can have (stored by the API) and the dot colour for each. */
@@ -36,7 +42,7 @@ export const priorities: { key: Priority; label: string; bg: string }[] = [
 ];
 
 /** Open means not finished yet. */
-export const isOpen = (kind: StageKind) => kind !== "done";
+export const isOpen = (kind: StageKind) => kind !== "done" && kind !== "archived";
 
 /** A file stored by the API. Its bytes are served at fileUrl(id). */
 export type FileInfo = { id: number; name: string; mime: string; size: number };
@@ -123,7 +129,13 @@ export type Task = {
   priority: Priority;
   assignee: number; // member id
   due: number; // days from today; negative is overdue
+  /** The time of day it is due, "17:30", when one was set. */
+  dueTime?: string;
+  /** Web links that go with the task: Google Docs, Sheets and so on. */
+  links: string[];
   waiting?: number; // hours it has been in review
+  /** For a task in an archive stage: whole days left before it is deleted. */
+  deleteIn?: number;
   files: TaskFile[];
   comments: TaskComment[];
 };
@@ -189,10 +201,20 @@ export function dateInDays(days: number) {
 
 const dayFormat = new Intl.DateTimeFormat("en-GB", { weekday: "short", day: "numeric", month: "short" });
 
-export function dueLabel(due: number) {
-  if (due === 0) return "Today";
-  if (due === 1) return "Tomorrow";
-  return dayFormat.format(startOfToday() + due * DAY);
+export function dueLabel(due: number, time?: string) {
+  const day = due === 0 ? "Today" : due === 1 ? "Tomorrow" : dayFormat.format(startOfToday() + due * DAY);
+  return time ? `${day}, ${clock(time)}` : day;
+}
+
+/** "23:05" as stored becomes "11:05 PM" for reading. */
+export function clock(time: string) {
+  const [h, m] = time.split(":").map(Number);
+  return `${h % 12 || 12}:${String(m).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`;
+}
+
+/** "Deleted today" or "Deleted in 3 days", for an archived task. */
+export function deleteLabel(days: number) {
+  return days <= 0 ? "Deleted today" : `Deleted in ${days} ${days === 1 ? "day" : "days"}`;
 }
 
 export function overdueLabel(due: number) {
